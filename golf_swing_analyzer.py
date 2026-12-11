@@ -9,7 +9,7 @@ from collections import deque
 from datetime import datetime
 import os
 import time
-
+import tkinter as tk
 
 class GolfSwingAnalyzer:
     """
@@ -20,7 +20,9 @@ class GolfSwingAnalyzer:
     def __init__(self, camera1_id=0, camera2_id=1, output_dir="output", 
                  buffer_seconds=5, cooldown_seconds=3, motion_threshold=500,
                  fps=30, resolution_camera1=(640, 480), resolution_camera2=(640, 480), 
-                 post_swing_seconds=2):
+                 post_swing_seconds=2, roi_box=(0.5, 0.8, 0.05, 0.1), downscale_factor=0.3):
+#                 post_swing_seconds=2, roi_box=(int((640/2)-80),int(480-150),int((640/2)+80),int(480 - 1)), downscale_factor=0.3):
+#                 post_swing_seconds=2, roi_box=(int((640/2)-35),int(480-100),int((640/2)+35),int(480 - 30)), downscale_factor=0.3):
         """
         Initialize the Golf Swing Analyzer.
         
@@ -35,6 +37,10 @@ class GolfSwingAnalyzer:
             resolution_camera1: Tuple of (width, height) for camera 1 resolution
             resolution_camera2: Tuple of (width, height) for camera 2 resolution
             post_swing_seconds: Seconds to record after motion stops
+            roi_box: starts off as (center of box x as % of screen width,
+                                    center of box y as % of screen width,
+                                    width of box as percentage of screen width,
+                                    height of box as percentage of screen height)
         """
         self.camera1_id = camera1_id
         self.camera2_id = camera2_id
@@ -65,30 +71,62 @@ class GolfSwingAnalyzer:
         self.last_swing_time = 0
         
         # Motion detection
-        self.prev_frame1 = None
-        self.prev_frame2 = None
         self.current_frame1 = None
         self.current_frame2 = None
-        self.motion_start_time = None
-        self.motion_detected = False
+        self.ball_strike_time = None
         self.frames_since_motion = 0
         self.min_motion_duration = 0.3  # Minimum duration of motion to consider it a swing
         self.post_motion_frames = int(fps * post_swing_seconds)  # Record after motion stops
+        self.roi_box = roi_box  # Region of interest box (x, y, w, h)
+        self.downscale_factor = downscale_factor  # Factor to downscale frames for processing
+        self.prev_ball_present = False
+        self.frame_count = 0
+        self.last_epoch_frame_count = 0
+        self.epoch_time = None
+
+        root = tk.Tk()
+        self.screen_width = root.winfo_screenwidth()
+        root.destroy()
         
+    #def set_roi_box(self, x1, y1, x2, y2):
+    #    """Update the ROI box coordinates."""
+    #    self.roi_box = (x1, y1, x2, y2)
+
     def initialize_cameras(self):
         """Initialize both cameras with proper settings."""
-        self.cap1 = cv2.VideoCapture(self.camera1_id)
-        self.cap2 = cv2.VideoCapture(self.camera2_id)
+        self.cap1 = cv2.VideoCapture(self.camera2_id)  # Use better camera as front
+        self.cap2 = cv2.VideoCapture(self.camera1_id)
         
-        # Set camera properties for camera 1
-        self.cap1.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution_camera1[0])
-        self.cap1.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution_camera1[1])
-        self.cap1.set(cv2.CAP_PROP_FPS, self.fps)
-        
-        # Set camera properties for camera 2
-        self.cap2.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution_camera2[0])
-        self.cap2.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution_camera2[1])
-        self.cap2.set(cv2.CAP_PROP_FPS, self.fps)
+        do_max = True
+        if do_max:
+            self.cap1.set(cv2.CAP_PROP_FRAME_WIDTH, 10000)
+            self.cap1.set(cv2.CAP_PROP_FRAME_HEIGHT, 10000)
+            self.cap1.set(cv2.CAP_PROP_FPS, 1000)
+            max_width1 = int(self.cap1.get(cv2.CAP_PROP_FRAME_WIDTH))
+            max_height1 = int(self.cap1.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            max_fps1 = int(self.cap1.get(cv2.CAP_PROP_FPS))
+            print(f"Max resolution1: {max_width1}x{max_height1} {max_fps1}")
+
+            self.cap2.set(cv2.CAP_PROP_FRAME_WIDTH, 10000)
+            self.cap2.set(cv2.CAP_PROP_FRAME_HEIGHT, 10000)
+            self.cap2.set(cv2.CAP_PROP_FPS, 1000)
+            max_width2 = int(self.cap2.get(cv2.CAP_PROP_FRAME_WIDTH))
+            max_height2 = int(self.cap2.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            max_fps2 = int(self.cap2.get(cv2.CAP_PROP_FPS))
+            print(f"Max resolution1: {max_width2}x{max_height2} {max_fps2}")
+
+            self.resolution_camera1 = (max_width1, max_height1)
+            self.resolution_camera2 = (max_width2, max_height2)
+        else:
+            # Set camera properties for camera 1
+            self.cap1.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution_camera1[0])
+            self.cap1.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution_camera1[1])
+            self.cap1.set(cv2.CAP_PROP_FPS, self.fps)
+            
+            # Set camera properties for camera 2
+            self.cap2.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution_camera2[0])
+            self.cap2.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution_camera2[1])
+            self.cap2.set(cv2.CAP_PROP_FPS, self.fps)
         
         # Verify cameras are opened
         if not self.cap1.isOpened():
@@ -97,39 +135,49 @@ class GolfSwingAnalyzer:
             raise RuntimeError(f"Cannot open camera {self.camera2_id}")
         
         print(f"Cameras initialized: {self.camera1_id} and {self.camera2_id}")
+
+        center_x = int(self.resolution_camera1[0] * self.roi_box[0])
+        center_y = int(self.resolution_camera1[1] * self.roi_box[1])
+        self.roi_box = (center_x - int((self.resolution_camera1[0] * self.roi_box[2]) / 2),
+                        center_y - int((self.resolution_camera1[1] * self.roi_box[3]) / 2),
+                        center_x + int((self.resolution_camera1[0] * self.roi_box[2]) / 2),
+                        center_y + int((self.resolution_camera1[1] * self.roi_box[3]) / 2))
+        print(self.roi_box)
         
-    def detect_motion(self, frame, prev_frame):
+    def detect_ball(self, frame):
         """
         Detect motion between current frame and previous frame.
         
-        Args:
-            frame: Current frame
-            prev_frame: Previous frame
-            
         Returns:
             bool: True if significant motion detected
         """
-        if prev_frame is None:
-            return False
-        
+        #frame = frame.copy()
+        h1, w1 = frame.shape[:2]
+        # Downscale frames
+        #frame = cv2.resize(frame, (0, 0), fx=self.downscale_factor, fy=self.downscale_factor)
+        h2, w2 = frame.shape[:2]
+        # Adjust ROI for downscaled frames
+        x1, y1, x2, y2 = self.roi_box
+        #x1, y1, x2, y2 = [int(coord * self.downscale_factor) for coord in self.roi_box]
+        #print(h1, w1, h2, w2, x1, y1, x2, y2)
+        #roi = frame
+        roi = frame[y1:y2, x1:x2]
+        #cv2.rectangle(roi, (x1, y1), (x2, y2), (0,255,0), 2)
+
         # Convert frames to grayscale
-        gray1 = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
-        gray2 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         
         # Apply Gaussian blur to reduce noise
-        gray1 = cv2.GaussianBlur(gray1, (21, 21), 0)
-        gray2 = cv2.GaussianBlur(gray2, (21, 21), 0)
+        gray = cv2.GaussianBlur(gray, (21, 21), 0)
+        cv2.imshow("circle detector", gray)
+        #if cv2.waitKey(1) & 0xFF == ord('q'):
+        #    print("Quitting...")
         
-        # Compute absolute difference
-        frame_diff = cv2.absdiff(gray1, gray2)
-        
-        # Apply threshold
-        _, thresh = cv2.threshold(frame_diff, 25, 255, cv2.THRESH_BINARY)
-        
-        # Calculate motion score
-        motion_score = np.sum(thresh)
-        
-        return motion_score > self.motion_threshold * 255
+        circles = cv2.HoughCircles(
+            gray, cv2.HOUGH_GRADIENT, dp=1.5, minDist=20,
+            param1=50, param2=30, minRadius=15, maxRadius=75
+        )
+        return circles is not None
     
     def combine_frames_side_by_side(self, frame1, frame2):
         """
@@ -146,6 +194,10 @@ class GolfSwingAnalyzer:
         h1, w1 = frame1.shape[:2]
         h2, w2 = frame2.shape[:2]
         
+        x1, y1, x2, y2 = self.roi_box
+
+        #print(h1, w1, h2, w2, x1, y1, x2, y2)
+        cv2.rectangle(frame1, (x1, y1), (x2, y2), (0,255,0), 2)
         if h1 != h2:
             # Resize to match height
             target_height = min(h1, h2)
@@ -154,6 +206,10 @@ class GolfSwingAnalyzer:
         
         # Concatenate horizontally
         combined = np.hstack((frame1, frame2))
+        h, w = combined.shape[:2]
+        scale = self.screen_width / w
+        new_size = (self.screen_width, int(h * scale))
+        combined = cv2.resize(combined, new_size)
         return combined
     
     def save_swing_video(self):
@@ -200,68 +256,41 @@ class GolfSwingAnalyzer:
         # Store current frames for display
         self.current_frame1 = frame1
         self.current_frame2 = frame2
+
+        # Always add frames to circular buffer
+        self.buffer1.append(frame1.copy())
+        self.buffer2.append(frame2.copy())
         
-        # Detect motion in both cameras
-        motion1 = self.detect_motion(frame1, self.prev_frame1)
-        motion2 = self.detect_motion(frame2, self.prev_frame2)
-        motion = motion1 or motion2
+        if self.frame_count % 5 != 0:
+            return True
+        
+        # Detect ball in front-facing camera
+        ball_present = self.detect_ball(frame1)
         
         current_time = time.time()
         
-        # Check if we're in cooldown period after a recent swing
-        in_cooldown = (current_time - self.last_swing_time) < self.cooldown_seconds
-        
-        if not self.is_recording:
-            # Always add frames to circular buffer
-            self.buffer1.append(frame1.copy())
-            self.buffer2.append(frame2.copy())
-            
-            # Check for start of motion (potential swing)
-            if motion and not in_cooldown:
-                if self.motion_start_time is None:
-                    self.motion_start_time = current_time
-                elif (current_time - self.motion_start_time) >= self.min_motion_duration:
-                    # Motion has been sustained long enough, start recording
-                    print("Swing detected! Starting recording...")
-                    self.is_recording = True
-                    self.motion_detected = True
-                    self.frames_since_motion = 0
-                    
-                    # Initialize recording with buffered frames
-                    self.recording_frames1 = list(self.buffer1)
-                    self.recording_frames2 = list(self.buffer2)
+        if self.ball_strike_time is None:
+            if self.prev_ball_present:
+                if not ball_present:
+                    print("ball to no ball")
+                    self.prev_ball_present = False
+                    # The ball was there and now it is gone so wait one more second and record clip.
+                    self.ball_strike_time = current_time
             else:
-                # Reset motion start time if motion stops
-                if not motion:
-                    self.motion_start_time = None
+                if ball_present:
+                    print("no ball to ball")
+                    self.prev_ball_present = True
         else:
-            # Currently recording
-            self.recording_frames1.append(frame1.copy())
-            self.recording_frames2.append(frame2.copy())
-            
-            if motion:
-                self.frames_since_motion = 0
-            else:
-                self.frames_since_motion += 1
-            
-            # Stop recording if motion has stopped for enough frames
-            if self.frames_since_motion >= self.post_motion_frames:
-                print(f"Swing complete! Recorded {len(self.recording_frames1)} frames")
-                self.save_swing_video()
+            if (current_time - self.ball_strike_time) >= 1.0:
+                print("Ball strike detected! Saving clip...")
                 
-                # Reset state
-                self.is_recording = False
-                self.motion_detected = False
-                self.frames_since_motion = 0
-                self.motion_start_time = None
-                self.recording_frames1 = []
-                self.recording_frames2 = []
-                self.last_swing_time = current_time
-        
-        # Update previous frames
-        self.prev_frame1 = frame1
-        self.prev_frame2 = frame2
-        
+                # Initialize recording with buffered frames
+                self.recording_frames1 = list(self.buffer1)
+                self.recording_frames2 = list(self.buffer2)
+                
+                # Reset ball strike time
+                self.ball_strike_time = None
+
         return True
     
     def run(self, display=True):
@@ -271,16 +300,36 @@ class GolfSwingAnalyzer:
         Args:
             display: If True, display live camera feeds
         """
+        self.epoch_time = time.time()
+
         try:
             self.initialize_cameras()
             print("Golf Swing Analyzer started. Press 'q' to quit.")
             print(f"Monitoring cameras {self.camera1_id} and {self.camera2_id}...")
             print(f"Output directory: {self.output_dir}")
+
+            ret1, frame1 = self.cap1.read()
+            ret2, frame2 = self.cap2.read()
+            if ret1:
+                print(f"Camera 1 frame size: {frame1.shape}")  # (height, width, channels)
+            if ret2:
+                print(f"Camera 2 frame size: {frame2.shape}")
             
             while True:
                 success = self.process_frame()
                 if not success:
                     break
+
+                self.frame_count += 1
+                current_time = time.time()
+
+                if current_time - self.epoch_time > 5:
+                    frame_count_diff = self.frame_count - self.last_epoch_frame_count
+                    fps = frame_count_diff / (current_time - self.epoch_time)
+                    print(f"Processing FPS: {fps:.2f}")
+
+                    self.epoch_time = current_time
+                    self.last_epoch_frame_count = self.frame_count
                 
                 # Display live feed if requested
                 if display:
