@@ -9,13 +9,25 @@ from collections import deque
 from datetime import datetime
 import os
 import time
-import tkinter as tk
+from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector
+try:
+    import tkinter as tk
+except ImportError:
+    # Headless environments (CI, servers without python3-tk) lack tkinter;
+    # detection and clip saving don't need a display, so degrade instead of
+    # failing at import (the __init__ below falls back to a width).
+    tk = None
 
 class GolfSwingAnalyzer:
     """
     Monitors two cameras and detects golf swings.
     When a swing is detected, creates a side-by-side video clip.
     """
+    # Fallback centroid for frames whose extraction failed, or for the
+    # headless test seam that feeds energy without a real frame. Class-level
+    # so instances built via __new__ (integration tests) get it without
+    # __init__ running.
+    _last_centroid = (0, 0)
     
     def __init__(self, camera1_id=0, camera2_id=1, output_dir="output", 
                  buffer_seconds=5, cooldown_seconds=3, motion_threshold=500,
@@ -73,20 +85,29 @@ class GolfSwingAnalyzer:
         # Motion detection
         self.current_frame1 = None
         self.current_frame2 = None
-        self.ball_strike_time = None
-        self.frames_since_motion = 0
-        self.min_motion_duration = 0.3  # Minimum duration of motion to consider it a swing
+        # Swing detection: per-frame motion energy + centroid feed the fusion
+        # detector; the events it emits drive the clip-save path in
+        # process_frame/_advance_swing_recording.
+        self.motion = MotionAnalyzer()
+        self.detector = SwingDetector(fps=fps, cooldown_sec=cooldown_seconds)
+        self.events = []  # SwingEvents emitted during this run
+        self.post_roll_remaining = 0  # countdown of post-swing tail frames
         self.post_motion_frames = int(fps * post_swing_seconds)  # Record after motion stops
         self.roi_box = roi_box  # Region of interest box (x, y, w, h)
         self.downscale_factor = downscale_factor  # Factor to downscale frames for processing
-        self.prev_ball_present = False
         self.frame_count = 0
         self.last_epoch_frame_count = 0
         self.epoch_time = None
 
-        root = tk.Tk()
-        self.screen_width = root.winfo_screenwidth()
-        root.destroy()
+        if tk is not None:
+            root = tk.Tk()
+            self.screen_width = root.winfo_screenwidth()
+            root.destroy()
+        else:
+            # No display to query; output clips fall back to the combined
+            # camera width so combine_frames_side_by_side still has a target.
+            self.screen_width = (self.resolution_camera1[0]
+                                 + self.resolution_camera2[0])
         
     #def set_roi_box(self, x1, y1, x2, y2):
     #    """Update the ROI box coordinates."""
@@ -143,41 +164,6 @@ class GolfSwingAnalyzer:
                         center_x + int((self.resolution_camera1[0] * self.roi_box[2]) / 2),
                         center_y + int((self.resolution_camera1[1] * self.roi_box[3]) / 2))
         print(self.roi_box)
-        
-    def detect_ball(self, frame):
-        """
-        Detect motion between current frame and previous frame.
-        
-        Returns:
-            bool: True if significant motion detected
-        """
-        #frame = frame.copy()
-        h1, w1 = frame.shape[:2]
-        # Downscale frames
-        #frame = cv2.resize(frame, (0, 0), fx=self.downscale_factor, fy=self.downscale_factor)
-        h2, w2 = frame.shape[:2]
-        # Adjust ROI for downscaled frames
-        x1, y1, x2, y2 = self.roi_box
-        #x1, y1, x2, y2 = [int(coord * self.downscale_factor) for coord in self.roi_box]
-        #print(h1, w1, h2, w2, x1, y1, x2, y2)
-        #roi = frame
-        roi = frame[y1:y2, x1:x2]
-        #cv2.rectangle(roi, (x1, y1), (x2, y2), (0,255,0), 2)
-
-        # Convert frames to grayscale
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        
-        # Apply Gaussian blur to reduce noise
-        gray = cv2.GaussianBlur(gray, (21, 21), 0)
-        cv2.imshow("circle detector", gray)
-        #if cv2.waitKey(1) & 0xFF == ord('q'):
-        #    print("Quitting...")
-        
-        circles = cv2.HoughCircles(
-            gray, cv2.HOUGH_GRADIENT, dp=1.5, minDist=20,
-            param1=50, param2=30, minRadius=15, maxRadius=75
-        )
-        return circles is not None
     
     def combine_frames_side_by_side(self, frame1, frame2):
         """
@@ -248,11 +234,11 @@ class GolfSwingAnalyzer:
         # Read frames
         ret1, frame1 = self.cap1.read()
         ret2, frame2 = self.cap2.read()
-        
+
         if not ret1 or not ret2:
             print("Failed to read from cameras")
             return False
-        
+
         # Store current frames for display
         self.current_frame1 = frame1
         self.current_frame2 = frame2
@@ -260,38 +246,75 @@ class GolfSwingAnalyzer:
         # Always add frames to circular buffer
         self.buffer1.append(frame1.copy())
         self.buffer2.append(frame2.copy())
-        
-        if self.frame_count % 5 != 0:
-            return True
-        
-        # Detect ball in front-facing camera
-        ball_present = self.detect_ball(frame1)
-        
-        current_time = time.time()
-        
-        if self.ball_strike_time is None:
-            if self.prev_ball_present:
-                if not ball_present:
-                    print("ball to no ball")
-                    self.prev_ball_present = False
-                    # The ball was there and now it is gone so wait one more second and record clip.
-                    self.ball_strike_time = current_time
-            else:
-                if ball_present:
-                    print("no ball to ball")
-                    self.prev_ball_present = True
-        else:
-            if (current_time - self.ball_strike_time) >= 1.0:
-                print("Ball strike detected! Saving clip...")
-                
-                # Initialize recording with buffered frames
-                self.recording_frames1 = list(self.buffer1)
-                self.recording_frames2 = list(self.buffer2)
-                
-                # Reset ball strike time
-                self.ball_strike_time = None
+
+        # Swing detection seam: analyze the front camera for motion energy +
+        # centroid and feed the fusion detector. The old detect_ball-every-5th-
+        # frame ROI + HoughCircles path is gone: the detector's rolling
+        # baseline normalizes illumination, its temporal-structure gates reject
+        # walking, and ball evidence is an optional confidence boost only --
+        # never a precondition, since the reference clip has no clean ball.
+        gray1 = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
+        fm = self.motion.analyze(gray1)
+        event = self._process_motion(fm.energy, fm.centroid)
+
+        if event is not None:
+            self._begin_swing_recording(event)
+        elif self.is_recording:
+            self._advance_swing_recording()
 
         return True
+
+    def _process_motion(self, energy, centroid=None, ball_present=False):
+        """Feed one frame's motion summary into the swing detector.
+
+        Single detection seam: production (process_frame) passes the real
+        MotionAnalyzer output; headless tests pass energy only. Returns the
+        SwingEvent closed by this frame, or None. When no centroid is given,
+        the last known one is reused: the compactness gate needs centroid
+        data, and a burst whose frames all lack it would otherwise be
+        rejected for want of evidence.
+        """
+        if centroid is None:
+            centroid = self._last_centroid
+        else:
+            self._last_centroid = centroid
+        event = self.detector.update(
+            FrameMotion(energy=energy, centroid=centroid),
+            ball_present=ball_present)
+        if event is not None:
+            self.events.append(event)
+        return event
+
+    def _begin_swing_recording(self, event):
+        """Snapshot the ring buffer as pre-roll and start post-roll capture.
+
+        The buffer already holds `buffer_seconds` of video up to and
+        including the burst, so it covers the design's pre-roll; the
+        post-swing tail is captured frame by frame in
+        _advance_swing_recording and written by save_swing_video.
+        """
+        if self.is_recording:
+            # The detector's cooldown normally prevents this (it exceeds the
+            # post-roll length by default); the guard keeps a shortened
+            # cooldown from interleaving two clips.
+            return
+        self.recording_frames1 = list(self.buffer1)
+        self.recording_frames2 = list(self.buffer2)
+        self.is_recording = True
+        self.post_roll_remaining = self.post_motion_frames
+        print(f"Swing detected (peak frame {event.peak_frame}, confidence "
+              f"{event.confidence:.2f}); recording post-roll")
+
+    def _advance_swing_recording(self):
+        """Append one post-roll frame; write the clip when the tail ends."""
+        # Copy so the clip owns its frames: the live display path draws
+        # rectangles onto current_frame1/2 in place.
+        self.recording_frames1.append(self.current_frame1.copy())
+        self.recording_frames2.append(self.current_frame2.copy())
+        self.post_roll_remaining -= 1
+        if self.post_roll_remaining <= 0:
+            self.save_swing_video()
+            self.is_recording = False
     
     def run(self, display=True):
         """

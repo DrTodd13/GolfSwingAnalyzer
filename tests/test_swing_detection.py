@@ -86,3 +86,29 @@ def test_cooldown_allows_second_swing():
     cent = [(300, 200)] * len(seq)
     events = _run(det, seq, cent)
     assert len(events) == 2  # cooldown must expire between bursts
+
+
+# --- Task 3: integration smoke test (GolfSwingAnalyzer wiring) -----------
+
+def test_analyzer_emits_event_on_synthetic_burst():
+    """Wire-level smoke test: a synthetic burst through the real classes
+    produces exactly one event."""
+    from golf_swing_analyzer import GolfSwingAnalyzer
+    # Use a minimal instance that does not open cameras.
+    ana = GolfSwingAnalyzer.__new__(GolfSwingAnalyzer)
+    ana.motion = MotionAnalyzer()
+    ana.detector = SwingDetector(fps=30)
+    ana.frame_count = 0
+    ana.events = []
+    # Feed 200 quiet frames, then a 30-frame burst, then quiet frames again.
+    # The trailing quiet run is required: the detector's hysteresis trailing
+    # edge closes a burst only when the smoothed energy drops back below
+    # k2 * baseline, which never happens while the burst keeps feeding (the
+    # plan's original sequence ended mid-burst and could not emit an event).
+    for i in range(200):
+        ana._process_motion(0.05)
+    for i in range(30):
+        ana._process_motion(2.5)
+    for i in range(30):
+        ana._process_motion(0.05)
+    assert len(ana.events) == 1
