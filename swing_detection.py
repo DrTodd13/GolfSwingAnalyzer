@@ -10,7 +10,9 @@ This module is the detection core consumed by golf_swing_analyzer.py:
 Design reference: docs/superpowers/specs/2026-12-10-swing-detection-design.md.
 """
 
+from collections import deque
 from dataclasses import dataclass
+import math
 
 import cv2
 import numpy as np
@@ -127,3 +129,202 @@ class MotionAnalyzer:
         cv2.resize(frame_gray, self._small_size, dst=self._small_buf,
                    interpolation=cv2.INTER_AREA)
         return self._small_buf
+
+
+@dataclass(frozen=True)
+class SwingEvent:
+    """A completed swing as detected by SwingDetector.
+
+    All fields are 0-based frame indices into the consumed frame stream:
+    start_frame
+        First frame whose smoothed energy crossed the start threshold
+        (smoothed > k1 * baseline) after a qualifying quiet gap.
+    end_frame
+        First frame whose smoothed energy dropped back below the end
+        threshold (smoothed < k2 * baseline) — the burst's trailing edge.
+    peak_frame
+        Frame of maximum smoothed energy within the burst.
+    confidence
+        0..1 fusion score (peak ratio + validation gates + ball evidence).
+    """
+
+    start_frame: int
+    end_frame: int
+    peak_frame: int
+    confidence: float
+
+
+class SwingDetector:
+    """Rolling-baseline swing detector with walk rejection (fusion stage).
+
+    Consumes one FrameMotion per frame via update() and emits a SwingEvent
+    when a short, compact, quiet-gap-validated motion burst qualifies as a
+    swing. Discrimination against walking/jogging is temporal, not
+    amplitude-only:
+
+    - amplitude ratio: a burst only starts once smoothed energy exceeds
+      k1 * baseline (2x), so sustained walking-level motion never triggers;
+    - duration cap: a burst running longer than burst_max_sec is aborted
+      without an event (jogging, continuous practice swings);
+    - compactness: burst centroids must cluster around their mean within
+      MAX_CENTROID_SPREAD_PX (a swing pivots in place; a walk translates
+      across the frame);
+    - quiet gap: a burst may only start after quiet_min_sec of sub-k2
+      baseline energy, rejecting bursts glued to prior activity.
+
+    Ball evidence (ball_present) adds +0.2 to confidence but is never
+    required for detection — its absence must not block a clean swing.
+
+    Baseline and smoothing both include the current frame:
+    - baseline = median of the last baseline_window_sec*fps frame energies
+      (robust to a <=30-frame burst sitting inside the window);
+    - smoothed = mean of the last smooth_window energies (kills single-frame
+      noise, e.g. a dropped camera bump).
+    """
+
+    # Max centroid spread (px from the burst centroid mean) still considered
+    # "pivoting in place" (a swing) rather than translating (walking).
+    # Module constant rather than a constructor parameter: the pinned
+    # __init__ signature leaves no room for it; Task 4 tunes it against the
+    # reference clip if 250 px proves too loose/tight.
+    MAX_CENTROID_SPREAD_PX = 250.0
+
+    def __init__(self, fps, k1=2.0, k2=1.2, burst_max_sec=2.0,
+                 quiet_min_sec=0.5, cooldown_sec=3.0, baseline_window_sec=10.0,
+                 smooth_window=9):
+        self._fps = float(fps)
+        self._k1 = float(k1)
+        self._k2 = float(k2)
+        # Time constants -> frame counts (round, min 1 so nothing degenerates).
+        self._burst_max_frames = max(1, int(round(burst_max_sec * self._fps)))
+        self._quiet_min_frames = max(1, int(round(quiet_min_sec * self._fps)))
+        self._cooldown_frames = max(0, int(round(cooldown_sec * self._fps)))
+        self._baseline_len = max(1, int(round(baseline_window_sec * self._fps)))
+        self._smooth_window = max(1, int(smooth_window))
+
+        self._history = deque(maxlen=self._baseline_len)
+        self._smooth_buf = deque(maxlen=self._smooth_window)
+
+        # Frame counter; update() is called once per frame, first frame = 0.
+        self._frame = 0
+        # Start frame of the most recent accepted event (cooldown anchor).
+        self._last_event_start: int | None = None
+
+        # Burst state (only meaningful while _in_burst is True).
+        self._in_burst = False
+        self._burst_start = 0
+        self._peak_frame = 0
+        self._peak_smoothed = 0.0
+        self._burst_centroids: list[tuple[int, int] | None] = []
+        self._quiet_at_start = 0
+
+        # Consecutive frames with smoothed below the end threshold k2*B.
+        # Held (neither incremented nor reset) while smoothed sits in the
+        # hysteresis zone between k2*B and k1*B, so a gradually rising swing
+        # keeps its quiet-gap credit instead of losing it at the threshold.
+        self._quiet_run = 0
+
+    def update(self, fm: FrameMotion, ball_present: bool = False) -> SwingEvent | None:
+        """Consume one frame's motion; return a SwingEvent on burst end.
+
+        Exactly one event can be returned per call, and only on the frame
+        the burst ends (smoothed drops back below k2 * baseline). Returns
+        None otherwise, including when a burst is rejected by the compactness,
+        quiet-gap or cooldown gates.
+        """
+        self._history.append(fm.energy)
+        self._smooth_buf.append(fm.energy)
+        # Both include the current frame (see class docstring).
+        smoothed = float(sum(self._smooth_buf)) / len(self._smooth_buf)
+        baseline = float(np.median(self._history))
+
+        k1_b = self._k1 * baseline
+        k2_b = self._k2 * baseline
+
+        event = None
+        if self._in_burst:
+            # --- inside a burst -----------------------------------------
+            self._burst_centroids.append(fm.centroid)
+            if smoothed > self._peak_smoothed:
+                self._peak_smoothed = smoothed
+                self._peak_frame = self._frame
+
+            run_len = self._frame - self._burst_start + 1
+            if run_len > self._burst_max_frames:
+                # Sustained above threshold for too long -> walking/jogging,
+                # not a swing. Abort with no event.
+                self._in_burst = False
+                self._quiet_run = 0
+            elif smoothed < k2_b:
+                # Trailing edge reached: run acceptance gates before emitting.
+                event = self._finish_burst(baseline, ball_present)
+                self._in_burst = False
+        else:
+            # --- between bursts ------------------------------------------
+            can_start = smoothed > k1_b and self._quiet_run >= self._quiet_min_frames
+            if can_start:
+                self._in_burst = True
+                self._burst_start = self._frame
+                self._peak_frame = self._frame
+                self._peak_smoothed = smoothed
+                self._burst_centroids = [fm.centroid]
+                # Snapshot the quiet gap that preceded the burst; it is the
+                # acceptance gate for the event, checked at burst end.
+                self._quiet_at_start = self._quiet_run
+                self._quiet_run = 0
+            elif smoothed < k2_b:
+                self._quiet_run += 1
+            elif smoothed >= k1_b:
+                self._quiet_run = 0
+            # else: hysteresis zone (k2*B <= smoothed <= k1*B) — hold.
+
+        if event is not None:
+            self._last_event_start = event.start_frame
+
+        self._frame += 1
+        return event
+
+    def _finish_burst(self, baseline: float, ball_present: bool) -> SwingEvent | None:
+        """Acceptance gates + confidence scoring for a just-ended burst.
+
+        baseline is the rolling baseline for the current frame (the same
+        value update() computed), used for the peak-ratio confidence term.
+        Returns a SwingEvent when the burst qualifies, else None (rejected by
+        cooldown, insufficient quiet gap, or centroid drift). Called only
+        when _in_burst is True, so burst state is still intact.
+        """
+        # Cooldown: a new event's start must be at least cooldown_sec after
+        # the previous event's start — prevents follow-through / re-peek
+        # motion from re-triggering on the same swing.
+        if self._last_event_start is not None and \
+                self._burst_start - self._last_event_start < self._cooldown_frames:
+            return None
+
+        # Quiet gap before the burst (>= quiet_min_sec), snapshotted at start.
+        if self._quiet_at_start < self._quiet_min_frames:
+            return None
+
+        # Compactness: a swing pivots, so burst centroids cluster; a walk
+        # translates across the frame. Require at least half the burst frames
+        # to carry a centroid, then reject if the spread exceeds the cap.
+        pts = [c for c in self._burst_centroids if c is not None]
+        if len(pts) * 2 < len(self._burst_centroids):
+            return None
+        mx = sum(x for x, _ in pts) / len(pts)
+        my = sum(y for _, y in pts) / len(pts)
+        spread = max(math.hypot(x - mx, y - my) for x, y in pts)
+        if spread > self.MAX_CENTROID_SPREAD_PX:
+            return None
+
+        # Confidence: 0.2 burst detected + peak-ratio term (capped 0.3; full
+        # weight at ratio ~5) + 0.2 quiet-gap-validated + 0.2 compactness-
+        # validated (both are emission preconditions, so constant here) +
+        # 0.2 optional ball evidence. Capped at 1.0.
+        ratio = self._peak_smoothed / baseline if baseline > 0 else float("inf")
+        conf = 0.2 + min(0.3, 0.06 * ratio) + 0.2 + 0.2
+        if ball_present:
+            conf += 0.2
+        return SwingEvent(start_frame=self._burst_start,
+                          end_frame=self._frame,
+                          peak_frame=self._peak_frame,
+                          confidence=min(1.0, conf))

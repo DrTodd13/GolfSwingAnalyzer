@@ -31,3 +31,58 @@ def test_moving_square_high_energy_and_centroid():
     # centroid of the square ≈ (110, 110) in (x, y)
     assert abs(fm.centroid[0] - 110) <= 3
     assert abs(fm.centroid[1] - 110) <= 3
+
+
+# --- Task 2: SwingDetector (fusion + walk-vs-swing discrimination) --------
+from swing_detection import SwingDetector
+
+def _fm(energy, cx=None, cy=None):
+    return FrameMotion(energy=energy, centroid=(cx, cy) if cx is not None else None)
+
+def _run(det, energies, centroids=None):
+    """Feed a sequence; return list of (frame_index, SwingEvent)."""
+    out = []
+    n = len(energies)
+    for i, e in enumerate(energies):
+        c = centroids[i] if centroids else (None, None)
+        ev = det.update(_fm(e, c[0], c[1]))
+        if ev:
+            out.append((i, ev))
+    return out
+
+def test_swing_burst_detected():
+    det = SwingDetector(fps=30)
+    energies = [0.1] * 150 + [2.5] * 30 + [0.1] * 90
+    # centroid stable during burst (pivots in place)
+    centroids = [(300, 200)] * len(energies)
+    events = _run(det, energies, centroids)
+    assert len(events) == 1
+    idx, ev = events[0]
+    assert ev.peak_frame >= 0
+    assert ev.confidence > 0.5
+
+def test_walking_rejected():
+    det = SwingDetector(fps=30)
+    # 10s sustained moderate energy, centroid drifts across frame (walking)
+    energies = [0.6] * 300
+    centroids = [(50 + i * 2, 200) for i in range(300)]
+    events = _run(det, energies, centroids)
+    assert len(events) == 0
+
+def test_illumination_drift_ignored():
+    det = SwingDetector(fps=30)
+    # baseline creeps 0.1 -> 0.3 over 10s, no burst
+    energies = [0.1 + 0.2 * (i / 300.0) for i in range(300)]
+    events = _run(det, energies)
+    assert len(events) == 0
+
+def test_cooldown_allows_second_swing():
+    det = SwingDetector(fps=30)
+    def burst():
+        return [2.5] * 30
+    def quiet(n):
+        return [0.1] * n
+    seq = quiet(150) + burst() + quiet(60) + quiet(120) + burst() + quiet(60)
+    cent = [(300, 200)] * len(seq)
+    events = _run(det, seq, cent)
+    assert len(events) == 2  # cooldown must expire between bursts
