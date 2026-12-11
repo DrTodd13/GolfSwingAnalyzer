@@ -184,13 +184,21 @@ class SwingDetector:
 
     # Max centroid spread (px from the burst centroid mean) still considered
     # "pivoting in place" (a swing) rather than translating (walking).
-    # Module constant rather than a constructor parameter: the pinned
-    # __init__ signature leaves no room for it; Task 4 tunes it against the
-    # reference clip if 250 px proves too loose/tight.
-    MAX_CENTROID_SPREAD_PX = 250.0
+    # Tuned on swing0_14s.mp4 (Task 4): reference swing ~283 px, walk into
+    # frame ~332 px → 305 px splits them (22 px swing margin, 27 px walk
+    # margin). Module constant rather than a constructor parameter: the
+    # pinned __init__ signature leaves no room for it.
+    MAX_CENTROID_SPREAD_PX = 305.0
 
-    def __init__(self, fps, k1=2.0, k2=1.2, burst_max_sec=2.0,
-                 quiet_min_sec=0.5, cooldown_sec=3.0, baseline_window_sec=10.0,
+    # Defaults tuned on swing0_14s.mp4 (Task 4; full evidence table in the
+    # design doc). Walks hold S/B below k1=2.0 and never start a burst; the
+    # reference swing (f190-242, peak f230) clears every gate with these
+    # values, while the walk burst (f101-139, spread 332 px) and the
+    # approach burst (f162-182, spread 586 px) are rejected by the spread
+    # cap above. k2=2.0 was rejected: it merged the approach ramp into a
+    # premature 20-frame burst (f162-181) that passed every gate.
+    def __init__(self, fps, k1=2.0, k2=1.9, burst_max_sec=2.5,
+                 quiet_min_sec=0.15, cooldown_sec=3.0, baseline_window_sec=10.0,
                  smooth_window=9):
         self._fps = float(fps)
         self._k1 = float(k1)
