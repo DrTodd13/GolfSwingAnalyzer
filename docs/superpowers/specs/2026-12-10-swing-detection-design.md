@@ -19,10 +19,9 @@ Ball evidence is kept as an optional confidence boost, not a gate: if a ball-siz
 | morph open (3×3) | 0.11 |
 | connectedComponents | 1.30 |
 | resize → 90×160 + small diff | 0.05 |
-| HSV white/yellow blob scan | 0.93 |
-| **total** | **2.67** |
+| **total** | **1.53** |
 
-Budget 33.6 ms → **12.6× headroom**. Dual-camera doubles to ~5.3 ms, still fine. No optical flow (would add cost and instability; not needed for this discrimination task).
+Budget 33.6 ms → **21.9× headroom** on this per-op sum (Task-2 measurement, blob scan now removed). Review measured the full fusion loop end-to-end at **0.757 ms/frame** (~44× headroom) — both figures are recorded; the loop measurement is the operative one. The HSV white/yellow blob scan (0.93 ms) was deleted with `detect_ball` (no clean ball in the reference clip), so ball evidence remains an optional confidence boost with no per-frame scan. Dual-camera doubles the per-frame cost, still fine. No optical flow (would add cost and instability; not needed for this discrimination task).
 
 ## Walk-vs-swing discrimination
 Walking and swinging both produce motion; the difference is **temporal structure**, not amplitude:
@@ -53,11 +52,11 @@ On detection: ring buffer of the last ~1.5 s + capture ~1.5 s after the peak →
 | burst_max_sec | 2.5 (75 frames) | Swing burst f190–242 = 53 frames (22-frame headroom); 2.0 s (60 fr) leaves no room for a slightly slower swing. Walk (39 fr) and approach (21 fr) bursts are killed by spread anyway, so the cap stays tight |
 | quiet_min_sec | 0.15 (4 frames) | Dip supplies 7 frames of credit; 0.5 s (15 fr) exceeds the available credit and blocks every candidate burst |
 | cooldown_sec | 3.0 (unchanged) | Inter-burst gaps on this clip are ≫ 90 frames |
-| MAX_CENTROID_SPREAD_PX | 305.0 | Swing centroid spread 282.7 px (22 px margin) vs walk 332.0 px (27 px margin) vs approach 586.3 px. Grid {250, 300, 350}: 300 PASSes identically; 350 lets walk fire @f139 |
+| MAX_CENTROID_SPREAD_FRAC | 0.2077 (305 px at the 720×1280 calibration res) | Resolution-relative: cap = frac × frame diagonal, so the gate scales with camera resolution; absolute fallback 305.0 px when no frame shape is supplied. At calibration res: swing centroid spread 282.7 px (22 px margin) vs walk 332.0 px vs approach 586.3 px — gate outcomes unchanged |
 
-Rejected bursts on the reference clip: walk f101–139 (spread 332.0 px > 305), approach f162–182 (spread 586.3 px > 305).
+Rejected bursts on the reference clip: walk f101–139 (spread 332.0 px > cap), approach f162–182 (spread 586.3 px > cap). With the resolution-relative cap these rejections hold at any resolution that preserves the relative geometry; the absolute 305 px value applies only when no frame shape is supplied.
 
 Result: exactly 1 event — fires f242, peak f230 (reference peak f228; |Δ| = 2 ≤ tolerance 30). Walking windows t < 3.2 s / t > 11.7 s produce no events.
 
 ## Offline verification
-Run against `swing0_14s.mp4` (no cameras needed, `tests/test_offline_clip.py`): assert ≥ 1 swing event detected with peak within 30 frames of f228 (t≈7.67 s), and that no event fires outside the walking windows (t < 3.2 s, t > 11.7 s). With the tuned constants: exactly one event — fires f242, peak f230.
+Run against `swing0_14s.mp4` (no cameras needed; `tests/test_offline_clip.py`; the clip is gitignored, so the test skips cleanly when absent). Asserts **exactly one** event with peak within 30 frames of f228 (t≈7.67 s), that the event does not start inside the known FP bursts (walking f101–139, approach f162–182 — both sit inside the emit window, so the window check alone cannot catch them), and that the emit index stays within the active window (t ∈ [3.2, 11.7] s). With the tuned constants: exactly one event — fires f242, peak f230. `test_swing_clip_saved_end_to_end` additionally guards the save path end-to-end (fake cameras → real `process_frame()` → 210-frame clip on disk).

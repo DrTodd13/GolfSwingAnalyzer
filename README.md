@@ -5,7 +5,7 @@ A Python application that uses OpenCV to monitor two cameras (one facing a golfe
 ## Features
 
 - **Dual Camera Monitoring**: Simultaneously captures video from two cameras
-- **Automatic Swing Detection**: Uses motion detection to identify when a golf swing occurs
+- **Automatic Swing Detection**: fuses per-frame motion energy with temporal context (quiet gaps, centroid compactness) to distinguish real swings from walking
 - **Pre-Swing Buffer**: Captures video from before the swing starts (configurable buffer)
 - **Side-by-Side Output**: Combines both camera feeds into a single video with front and back views
 - **Automatic Clipping**: Saves only the swing portion, from start to finish
@@ -53,7 +53,7 @@ python run_analyzer.py
 Edit `config.py` to customize:
 
 - **Camera IDs**: Set which cameras to use (typically 0 and 1)
-- **Motion Threshold**: Adjust sensitivity for swing detection
+- **Detection Sensitivity**: Tuned via constants in `swing_detection.py` (see design doc); `MOTION_THRESHOLD`/`MIN_MOTION_DURATION` in config.py are accepted but currently unused
 - **Buffer Duration**: How many seconds before the swing to include
 - **Cooldown Period**: Time to wait between detecting swings
 - **Video Resolution**: Camera capture resolution (can be set independently for each camera)
@@ -68,9 +68,9 @@ Edit `config.py` to customize:
 
 1. **Continuous Monitoring**: The system continuously monitors both cameras
 2. **Circular Buffer**: Maintains a rolling buffer of recent frames (default 3 seconds)
-3. **Motion Detection**: Detects significant motion using frame differencing
-4. **Swing Identification**: When sustained motion is detected, begins recording
-5. **Automatic Stop**: Stops recording a few seconds after motion ceases
+3. **Motion Energy**: mean absolute difference on a small grayscale thumbnail, smoothed over a ~9-frame window and compared against a running-median baseline
+4. **Swing Identification**: a burst qualifies when energy exceeds ~2× baseline, is bounded by a quiet gap, and its motion centroid stays compact — swings pivot in place, walking translates
+5. **Automatic Recording**: recording starts on detection (with a pre-swing buffer) and continues a couple of seconds past the motion
 6. **Video Creation**: Combines frames from both cameras side-by-side
 7. **Save Output**: Exports the clip with a timestamp filename
 
@@ -93,8 +93,7 @@ Each video contains:
 - On Linux, you may need appropriate permissions for `/dev/video*`
 
 ### No Swings Detected
-- Adjust `MOTION_THRESHOLD` in config.py (lower = more sensitive)
-- Adjust `MIN_MOTION_DURATION` to require less sustained motion
+- Detection sensitivity lives in `swing_detection.py` constants, not config.py — `MOTION_THRESHOLD` and `MIN_MOTION_DURATION` are accepted but unused. Tune `k1`/`k2`, `quiet_min_sec`, `burst_max_sec`, or `MAX_CENTROID_SPREAD_FRAC` there; measured values and rationale are in `docs/superpowers/specs/2026-12-10-swing-detection-design.md`
 - Ensure adequate lighting and camera positioning
 
 ### Poor Performance
@@ -116,8 +115,8 @@ GolfSwingAnalyzer/
 
 ## Technical Details
 
-- **Motion Detection**: Uses frame differencing with Gaussian blur and thresholding
-- **Video Format**: MP4 with H.264 codec (compatible with most players)
+- **Motion Detection**: thumbnail mean|diff| energy plus largest-blob centroid from a full-resolution thresholded difference with morphological opening
+- **Video Format**: MP4 container (OpenCV `mp4v` codec)
 - **Frame Synchronization**: Ensures both cameras are synchronized frame-by-frame
 - **Buffer Management**: Efficient circular buffer using Python deque
 

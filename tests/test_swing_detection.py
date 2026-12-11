@@ -1,5 +1,9 @@
 # tests/test_swing_detection.py
+import cv2
+from collections import deque
+
 import numpy as np
+
 from swing_detection import MotionAnalyzer, FrameMotion
 
 
@@ -112,3 +116,91 @@ def test_analyzer_emits_event_on_synthetic_burst():
     for i in range(30):
         ana._process_motion(0.05)
     assert len(ana.events) == 1
+
+
+# --- Task 3b: end-to-end clip saving through process_frame() --------------
+
+class _FakeCam:
+    """Stand-in for cv2.VideoCapture: yields pre-generated frames."""
+
+    def __init__(self, frames):
+        self._frames = frames
+
+    def read(self):
+        frame = next(self._frames, None)
+        if frame is None:
+            return False, None
+        return True, frame
+
+
+def _synthetic_frames(rng):
+    """330 frames of 640x480 BGR: quiet noise floor, then a 30-frame burst.
+
+    Quiet frames carry per-pixel 0/1 noise so consecutive-frame energy is a
+    small constant (~0.25 on the 160x90 thumbnail): the detector's baseline.
+    The burst (frames 200-229) paints a 200x200 square whose brightness
+    blinks 64 <-> 224 every frame: mean |diff| stays ~28 (>> k1*baseline)
+    while the largest blob's centroid stays fixed at (300, 200), so the
+    compactness gate sees a pivot-in-place, not a translate.
+    """
+    base = np.full((480, 640, 3), 100, np.int16)
+    for i in range(330):
+        frame = base + rng.integers(0, 2, (480, 640, 3), np.int16)
+        if 200 <= i < 230:
+            frame[100:300, 200:400] = 224 if i % 2 else 64
+        yield frame.astype(np.uint8)
+
+
+def test_swing_clip_saved_end_to_end(tmp_path):
+    """process_frame() drives detection AND the clip-save path end to end.
+
+    The offline test covers detection on the real clip; this guards the save
+    wiring that nothing else touches: fake cameras feed real process_frame()
+    frames, the detector emits, _begin/_advance snapshot and append, and
+    save_swing_video writes the mp4. No VideoCapture writes, no tkinter.
+    """
+    from golf_swing_analyzer import GolfSwingAnalyzer
+
+    # Build via __new__ to skip __init__ (which opens real cameras and
+    # creates a GUI window); set only the attributes process_frame/save use.
+    ana = GolfSwingAnalyzer.__new__(GolfSwingAnalyzer)
+    ana.motion = MotionAnalyzer()
+    ana.detector = SwingDetector(fps=30)
+    ana.events = []
+    ana.buffer1 = deque(maxlen=150)
+    ana.buffer2 = deque(maxlen=150)
+    ana.is_recording = False
+    ana.recording_frames1 = []
+    ana.recording_frames2 = []
+    ana.post_roll_remaining = 0
+    ana.post_motion_frames = 60  # int(fps * post_swing_seconds=2)
+    ana.current_frame1 = None
+    ana.current_frame2 = None
+    ana.fps = 30
+    ana.output_dir = str(tmp_path)
+    ana.roi_box = (100, 100, 300, 200)  # ints: combine_frames draws it directly
+    ana.screen_width = 1280  # resize no-op -> output is 1280x480
+
+    rng = np.random.default_rng(20261211)
+    ana.cap1 = _FakeCam(_synthetic_frames(rng))
+    ana.cap2 = _FakeCam(_synthetic_frames(np.random.default_rng(20261212)))
+
+    for _ in range(330):
+        assert ana.process_frame()
+
+    # One event; clip = 150-frame pre-roll (buffer) + 60 post-roll frames.
+    assert len(ana.events) == 1
+    ev = ana.events[0]
+    assert ev.start_frame == 200  # first burst frame: smoothed already >> k1*baseline
+    assert ev.start_frame <= ev.peak_frame <= ev.end_frame
+
+    clips = sorted(tmp_path.glob("swing_*.mp4"))
+    assert len(clips) == 1
+    cap = cv2.VideoCapture(str(clips[0]))
+    assert cap.isOpened()
+    try:
+        assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 210
+        assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1280
+        assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 480
+    finally:
+        cap.release()

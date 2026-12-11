@@ -31,10 +31,17 @@ class FrameMotion:
         (x, y) in full-resolution pixel coordinates of the largest connected
         motion blob, or None when no blob survives thresholding + morph
         opening. Used downstream for walk-vs-swing compactness/drift checks.
+    shape:
+        (height, width) of the source frame, or None when the producer has
+        no shape to report (synthetic feeds). The detector scales its
+        compactness cap by the frame diagonal so one physical radius applies
+        at any capture resolution; without shape it falls back to the
+        absolute pixel constant.
     """
 
     energy: float
     centroid: tuple[int, int] | None
+    shape: tuple[int, int] | None = None
 
 
 class MotionAnalyzer:
@@ -88,7 +95,8 @@ class MotionAnalyzer:
             self._prev_small = small.copy()
             self._diff_full = np.empty_like(frame_gray)
             self._mask = np.empty(frame_gray.shape, np.uint8)
-            return FrameMotion(energy=0.0, centroid=None)
+            return FrameMotion(energy=0.0, centroid=None,
+                               shape=frame_gray.shape)
 
         # --- energy: mean |diff| on the thumbnail -------------------------
         diff_small = cv2.absdiff(small, self._prev_small)
@@ -113,7 +121,8 @@ class MotionAnalyzer:
         # --- roll buffers ---------------------------------------------------
         self._prev_full[...] = frame_gray
         self._prev_small[...] = small
-        return FrameMotion(energy=energy, centroid=centroid)
+        return FrameMotion(energy=energy, centroid=centroid,
+                           shape=frame_gray.shape)
 
     def _downscale(self, frame_gray: np.ndarray) -> np.ndarray:
         """INTER_AREA resize into a reused buffer.
@@ -166,9 +175,9 @@ class SwingDetector:
       k1 * baseline (2x), so sustained walking-level motion never triggers;
     - duration cap: a burst running longer than burst_max_sec is aborted
       without an event (jogging, continuous practice swings);
-    - compactness: burst centroids must cluster around their mean within
-      MAX_CENTROID_SPREAD_PX (a swing pivots in place; a walk translates
-      across the frame);
+    - compactness: burst centroids must cluster around their mean within a
+      cap scaled to the frame diagonal (a swing pivots in place; a walk
+      translates across the frame);
     - quiet gap: a burst may only start after quiet_min_sec of sub-k2
       baseline energy, rejecting bursts glued to prior activity.
 
@@ -182,12 +191,17 @@ class SwingDetector:
       noise, e.g. a dropped camera bump).
     """
 
-    # Max centroid spread (px from the burst centroid mean) still considered
-    # "pivoting in place" (a swing) rather than translating (walking).
-    # Tuned on swing0_14s.mp4 (Task 4): reference swing ~283 px, walk into
-    # frame ~332 px → 305 px splits them (22 px swing margin, 27 px walk
-    # margin). Module constant rather than a constructor parameter: the
-    # pinned __init__ signature leaves no room for it.
+    # Compactness cap: burst centroids must cluster within this radius
+    # (px from the burst centroid mean) to count as "pivoting in place"
+    # (a swing) rather than translating (walking). Expressed as a fraction
+    # of the frame diagonal so the radius scales with capture resolution
+    # instead of being absolute pixels — at the 720x1280 calibration size
+    # it equals MAX_CENTROID_SPREAD_PX exactly. Tuned on
+    # swing0_14s.mp4 (Task 4): reference swing ~283 px, walk into frame
+    # ~332 px → 305 px splits them (22 px swing margin, 27 px walk margin).
+    MAX_CENTROID_SPREAD_FRAC = 305.0 / math.hypot(720, 1280)
+    # Absolute fallback (same calibrated value) for feeds that carry no
+    # frame shape, e.g. synthetic headless test streams.
     MAX_CENTROID_SPREAD_PX = 305.0
 
     # Defaults tuned on swing0_14s.mp4 (Task 4; full evidence table in the
@@ -215,6 +229,9 @@ class SwingDetector:
 
         # Frame counter; update() is called once per frame, first frame = 0.
         self._frame = 0
+        # Latest (h, w) seen via FrameMotion.shape; None until a shaped
+        # frame arrives. Drives the resolution-scaled compactness cap.
+        self._frame_shape: tuple[int, int] | None = None
         # Start frame of the most recent accepted event (cooldown anchor).
         self._last_event_start: int | None = None
 
@@ -224,7 +241,6 @@ class SwingDetector:
         self._peak_frame = 0
         self._peak_smoothed = 0.0
         self._burst_centroids: list[tuple[int, int] | None] = []
-        self._quiet_at_start = 0
 
         # Consecutive frames with smoothed below the end threshold k2*B.
         # Held (neither incremented nor reset) while smoothed sits in the
@@ -237,9 +253,13 @@ class SwingDetector:
 
         Exactly one event can be returned per call, and only on the frame
         the burst ends (smoothed drops back below k2 * baseline). Returns
-        None otherwise, including when a burst is rejected by the compactness,
-        quiet-gap or cooldown gates.
+        None otherwise, including when a burst is rejected by the compactness
+        or cooldown gates.
         """
+        # Track the latest frame shape so the compactness cap can scale to
+        # the capture resolution (see _finish_burst).
+        if fm.shape is not None:
+            self._frame_shape = fm.shape
         self._history.append(fm.energy)
         self._smooth_buf.append(fm.energy)
         # Both include the current frame (see class docstring).
@@ -276,9 +296,6 @@ class SwingDetector:
                 self._peak_frame = self._frame
                 self._peak_smoothed = smoothed
                 self._burst_centroids = [fm.centroid]
-                # Snapshot the quiet gap that preceded the burst; it is the
-                # acceptance gate for the event, checked at burst end.
-                self._quiet_at_start = self._quiet_run
                 self._quiet_run = 0
             elif smoothed < k2_b:
                 self._quiet_run += 1
@@ -298,7 +315,7 @@ class SwingDetector:
         baseline is the rolling baseline for the current frame (the same
         value update() computed), used for the peak-ratio confidence term.
         Returns a SwingEvent when the burst qualifies, else None (rejected by
-        cooldown, insufficient quiet gap, or centroid drift). Called only
+        cooldown or centroid drift). Called only
         when _in_burst is True, so burst state is still intact.
         """
         # Cooldown: a new event's start must be at least cooldown_sec after
@@ -306,10 +323,6 @@ class SwingDetector:
         # motion from re-triggering on the same swing.
         if self._last_event_start is not None and \
                 self._burst_start - self._last_event_start < self._cooldown_frames:
-            return None
-
-        # Quiet gap before the burst (>= quiet_min_sec), snapshotted at start.
-        if self._quiet_at_start < self._quiet_min_frames:
             return None
 
         # Compactness: a swing pivots, so burst centroids cluster; a walk
@@ -321,7 +334,13 @@ class SwingDetector:
         mx = sum(x for x, _ in pts) / len(pts)
         my = sum(y for _, y in pts) / len(pts)
         spread = max(math.hypot(x - mx, y - my) for x, y in pts)
-        if spread > self.MAX_CENTROID_SPREAD_PX:
+        # Resolution-scaled cap: fraction of the frame diagonal, so the
+        # compactness radius tracks capture size instead of being absolute
+        # pixels (a walk spans fewer px at 640x480 than a swing does at
+        # 1080p). Absolute fallback when no shaped frame has been seen.
+        cap = (self.MAX_CENTROID_SPREAD_FRAC * math.hypot(*self._frame_shape)
+               if self._frame_shape is not None else self.MAX_CENTROID_SPREAD_PX)
+        if spread > cap:
             return None
 
         # Confidence: 0.2 burst detected + peak-ratio term (capped 0.3; full

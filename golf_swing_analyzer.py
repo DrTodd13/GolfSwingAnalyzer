@@ -255,7 +255,7 @@ class GolfSwingAnalyzer:
         # never a precondition, since the reference clip has no clean ball.
         gray1 = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
         fm = self.motion.analyze(gray1)
-        event = self._process_motion(fm.energy, fm.centroid)
+        event = self._process_motion(fm.energy, fm.centroid, shape=fm.shape)
 
         if event is not None:
             self._begin_swing_recording(event)
@@ -264,7 +264,8 @@ class GolfSwingAnalyzer:
 
         return True
 
-    def _process_motion(self, energy, centroid=None, ball_present=False):
+    def _process_motion(self, energy, centroid=None, ball_present=False,
+                        shape=None):
         """Feed one frame's motion summary into the swing detector.
 
         Single detection seam: production (process_frame) passes the real
@@ -272,14 +273,16 @@ class GolfSwingAnalyzer:
         SwingEvent closed by this frame, or None. When no centroid is given,
         the last known one is reused: the compactness gate needs centroid
         data, and a burst whose frames all lack it would otherwise be
-        rejected for want of evidence.
+        rejected for want of evidence. `shape` (h, w) is forwarded so the
+        detector's compactness cap scales to the capture resolution; None
+        means "unknown shape" and keeps the absolute-pixel fallback.
         """
         if centroid is None:
             centroid = self._last_centroid
         else:
             self._last_centroid = centroid
         event = self.detector.update(
-            FrameMotion(energy=energy, centroid=centroid),
+            FrameMotion(energy=energy, centroid=centroid, shape=shape),
             ball_present=ball_present)
         if event is not None:
             self.events.append(event)
@@ -382,6 +385,12 @@ class GolfSwingAnalyzer:
     
     def cleanup(self):
         """Release resources."""
+        # Stream ended mid post-roll (e.g. Ctrl-C): save the partial clip
+        # instead of dropping the detected swing. run() calls cleanup() in
+        # its finally block, so this also covers crashes.
+        if self.is_recording:
+            self.save_swing_video()
+            self.is_recording = False
         if self.cap1 is not None:
             self.cap1.release()
         if self.cap2 is not None:
