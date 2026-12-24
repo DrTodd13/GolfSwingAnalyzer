@@ -28,11 +28,16 @@ class GolfSwingAnalyzer:
     # so instances built via __new__ (integration tests) get it without
     # __init__ running.
     _last_centroid = (0, 0)
+    # Optional JSONL metrics sink (metrics_writer.MetricsWriter); None
+    # disables logging. Class-level default so __new__-built test instances
+    # don't AttributeError when a method checks it before __init__ ran.
+    metrics_writer = None
     
     def __init__(self, camera1_id=0, camera2_id=1, output_dir="output", 
                  buffer_seconds=5, cooldown_seconds=3, motion_threshold=500,
                  fps=30, resolution_camera1=(640, 480), resolution_camera2=(640, 480), 
-                 post_swing_seconds=2, roi_box=(0.5, 0.8, 0.05, 0.1), downscale_factor=0.3):
+                 post_swing_seconds=2, roi_box=(0.5, 0.8, 0.05, 0.1), downscale_factor=0.3,
+                 metrics_writer=None):
 #                 post_swing_seconds=2, roi_box=(int((640/2)-80),int(480-150),int((640/2)+80),int(480 - 1)), downscale_factor=0.3):
 #                 post_swing_seconds=2, roi_box=(int((640/2)-35),int(480-100),int((640/2)+35),int(480 - 30)), downscale_factor=0.3):
         """
@@ -53,6 +58,9 @@ class GolfSwingAnalyzer:
                                     center of box y as % of screen width,
                                     width of box as percentage of screen width,
                                     height of box as percentage of screen height)
+            metrics_writer: Optional MetricsWriter (metrics_writer.py). When
+                set, heartbeats, events, and (if it logs frames) per-frame
+                motion records are appended to its JSONL file.
         """
         self.camera1_id = camera1_id
         self.camera2_id = camera2_id
@@ -95,6 +103,7 @@ class GolfSwingAnalyzer:
         self.post_motion_frames = int(fps * post_swing_seconds)  # Record after motion stops
         self.roi_box = roi_box  # Region of interest box (x, y, w, h)
         self.downscale_factor = downscale_factor  # Factor to downscale frames for processing
+        self.metrics_writer = metrics_writer  # JSONL sink; None disables
         self.frame_count = 0
         self.last_epoch_frame_count = 0
         self.epoch_time = None
@@ -255,6 +264,11 @@ class GolfSwingAnalyzer:
         # never a precondition, since the reference clip has no clean ball.
         gray1 = cv2.cvtColor(frame1, cv2.COLOR_BGR2GRAY)
         fm = self.motion.analyze(gray1)
+        if self.metrics_writer is not None:
+            # Per-frame motion record; the writer computes `spread` from its
+            # own previous centroid (see metrics_writer.py).
+            self.metrics_writer.write_frame(self.frame_count, fm.energy,
+                                             fm.centroid)
         event = self._process_motion(fm.energy, fm.centroid, shape=fm.shape)
 
         if event is not None:
@@ -286,6 +300,9 @@ class GolfSwingAnalyzer:
             ball_present=ball_present)
         if event is not None:
             self.events.append(event)
+            if self.metrics_writer is not None:
+                self.metrics_writer.write_event(event,
+                                                 emit_index=len(self.events) - 1)
         return event
 
     def _begin_swing_recording(self, event):
@@ -319,14 +336,26 @@ class GolfSwingAnalyzer:
             self.save_swing_video()
             self.is_recording = False
     
-    def run(self, display=True):
+    def run(self, display=True, duration=None):
         """
         Run the golf swing analyzer.
         
         Args:
             display: If True, display live camera feeds
+            duration: Optional wall-clock cap in seconds. When reached the
+                loop stops on its own (headless runs over SSH must
+                self-terminate); cleanup() still saves any swing in progress.
         """
         self.epoch_time = time.time()
+        # Deadline anchor is kept separate from epoch_time: the 5 s FPS print
+        # below resets epoch_time every 5 s, which would corrupt a deadline
+        # derived from it.
+        deadline = None if duration is None else self.epoch_time + duration
+        # Heartbeat cadence (1 s) has its own clock and frame baseline so it
+        # never interferes with the 5 s FPS print.
+        next_heartbeat = self.epoch_time + 1.0
+        hb_base_frame = self.frame_count
+        hb_base_time = self.epoch_time
 
         try:
             self.initialize_cameras()
@@ -348,6 +377,23 @@ class GolfSwingAnalyzer:
 
                 self.frame_count += 1
                 current_time = time.time()
+
+                # One deadline check per iteration covers both the display
+                # and headless branches (the loop body is shared).
+                if deadline is not None and current_time >= deadline:
+                    print(f"Duration limit ({duration:g}s) reached; stopping.")
+                    break
+
+                # Heartbeat: liveness + fps measured over the last 1 s window.
+                if (self.metrics_writer is not None
+                        and current_time >= next_heartbeat):
+                    window = max(current_time - hb_base_time, 1e-9)
+                    fps = (self.frame_count - hb_base_frame) / window
+                    self.metrics_writer.write_heartbeat(
+                        current_time, fps, self.frame_count, self.is_recording)
+                    next_heartbeat = current_time + 1.0
+                    hb_base_frame = self.frame_count
+                    hb_base_time = current_time
 
                 if current_time - self.epoch_time > 5:
                     frame_count_diff = self.frame_count - self.last_epoch_frame_count

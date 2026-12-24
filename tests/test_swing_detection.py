@@ -132,6 +132,9 @@ class _FakeCam:
             return False, None
         return True, frame
 
+    def release(self):
+        """No-op: cleanup() calls release() on every capture."""
+
 
 def _synthetic_frames(rng):
     """330 frames of 640x480 BGR: quiet noise floor, then a 30-frame burst.

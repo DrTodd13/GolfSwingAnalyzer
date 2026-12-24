@@ -64,6 +64,54 @@ Edit `config.py` to customize:
 - Press `q` to quit the application
 - Videos are automatically saved to the `output/` directory
 
+## Running on the Windows Execution Host
+
+The Linux repo is the single source of truth; the Windows laptop
+(`drtod@192.168.1.13`, repo at `C:\dev\GolfSwingAnalyzer`) is the execution
+host for live-camera experiments. Code syncs on demand — no git inside the
+iteration loop. See `docs/superpowers/specs/2026-12-24-windows-exec-host-design.md`.
+
+### One-time setup (Windows)
+
+1. Python 3.12: `winget install -e --id Python.Python.3.12 --scope user --silent`
+2. In `C:\dev\GolfSwingAnalyzer`: `python -m venv venv`, then
+   `venv\Scripts\pip install -r requirements.txt pytest`
+3. The laptop owns its own `config.py` (camera IDs may differ from the dev
+   machine) — sync never overwrites it.
+4. `mkdir runs` — `MetricsWriter` does not create parent directories, so
+   `runs\` must exist before the first metrics run.
+
+### Iteration loop (from Linux)
+
+```bash
+# 1. Edit on Linux, then push code (tests included, config.py excluded):
+scripts/push_to_win.sh
+
+# 2. Run headless on Windows; auto-stops after --duration seconds:
+ssh drtod@192.168.1.13 "cd /d C:\dev\GolfSwingAnalyzer && venv\Scripts\python run_analyzer.py --no-display --duration 60 --metrics runs\exp1.jsonl"
+
+# 3. Pull results back — Windows cmd.exe has no `cat`, use `type`:
+ssh drtod@192.168.1.13 "type C:\dev\GolfSwingAnalyzer\runs\exp1.jsonl"
+
+# 4. Analyze on Linux, repeat. Swing clips land in output\ on the laptop;
+#    tar them back when needed:
+ssh drtod@192.168.1.13 "cd /d C:\dev\GolfSwingAnalyzer && tar cf - output" | tar xf -
+```
+
+### Metrics format
+
+JSONL, one record per line, flushed per line (survives SSH disconnects):
+
+- `heartbeat` (~1 s): `fps`, `frame_count`, `is_recording`
+- `event`: swing start/peak/end frames, `confidence`, `emit_index`
+- `frame` (only with `--metrics-frames`): `index`, `energy`, `centroid`,
+  `spread`
+
+`frame.spread` is the centroid's displacement from the last *valid* centroid
+(a None centroid never overwrites the remembered one) — a per-frame proxy for
+burst spread, since the detector only knows the true burst spread at event
+close.
+
 ## How It Works
 
 1. **Continuous Monitoring**: The system continuously monitors both cameras
