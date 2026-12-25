@@ -1,6 +1,6 @@
 # Batch Capture Mode — Design
 
-Date: 2026-12-24 · Status: approved (amended same day: canonical path + camera capability) · Size: small change
+Date: 2026-12-24 · Status: approved (amended same day: canonical path, camera capability, per-camera fps with the slower camera threaded) · Size: small change
 
 ## Intent
 
@@ -88,7 +88,7 @@ with the user's choice of local batch.
   `run_analyzer.py --batch 5`. Created and verified on the laptop during
   implementation.
 
-## Camera capability (amended 2026-12-24, per user instruction)
+## Camera capability (amended 2026-12-24, per user instruction; fps strategy revised same day: Option B)
 
 The user replaced the wrong webcam with the correct one and wants the program
 to use it to its utmost, preferring higher frame rates. The current
@@ -101,10 +101,16 @@ headless pacing sleep are driven by 30 → clip playback speed is wrong
 
 Amendment:
 
-- After probing, adopt the measured capabilities: set `self.fps` to the
-  highest FPS the cameras actually sustain. The side-by-side writer uses one
-  rate for both streams, so use the min of the two measured maxes — written
-  clips then play at real speed.
+- After probing, adopt the measured capabilities per camera. The side-by-side
+  writer uses one rate, and the user wants the better (front) camera at its
+  highest fps (2026-12-24, "Option B"): `self.fps` = the FASTER camera's
+  measured rate; the SLOWER camera runs on a background thread (started in
+  `initialize_cameras()`, stopped + joined in `cleanup()` before either cap is
+  released) so the run loop is never rate-limited by it. The composite plays
+  at real speed: the fast view is full-rate, the slow view updates at its own
+  rate — each frame shown until replaced (slight stutter, not slow motion).
+  Equal measured rates → no thread; the loop reads both cameras blocking, as
+  today. Detection constants run at the loop rate (the faster camera's fps).
 - Frame rate takes precedence over resolution (user's emphasis): if the
   driver's max resolution caps FPS below the configured target, probe the
   resolution×FPS tradeoff and pick the highest sustained FPS at a sane
@@ -114,6 +120,17 @@ Amendment:
 - Detection constants are seconds-based (buffer, cooldown, post-roll) and
   stay FPS-independent; the pre-roll ring buffer grows with FPS
   (frames = fps × seconds), which is acceptable.
+- Camera mapping (confirmed with the user 2026-12-24): the code's front slot
+  is `camera2_id` = index 1 — the better 30.1 fps camera, placed front-facing;
+  the back slot is `camera1_id` = index 0 — the 14.8 fps laptop camera viewing
+  the user's right side in line with the ball's flight path. The physical
+  setup already matches the code mapping; no remap needed. (`config.py`'s
+  inline front/back comments are stale.)
+- Buffer memory under Option B: each ring buffer holds `buffer_seconds ×
+  self.fps` frames (~90 frames at 3 s): ~250 MB for the 720p front slot,
+  ~83 MB for the 480p back slot. `list(buffer)` snapshots at record start are
+  references, not copies; post-roll appends are copies. Peak ~400 MB —
+  acceptable.
 - `config.py`'s `FPS`/`RESOLUTION_*` become targets/fallbacks that probing
   overrides. `config.py` is laptop-owned (deliberately not synced).
 
@@ -125,6 +142,7 @@ Amendment:
 - Whether `run_batch.bat` is committed to the repo or created only on the
   laptop — I lean toward committing it (lives in the repo, documents the entry
   point) using relative paths so it survives moves.
-- Camera-capability amendment: adopt measured FPS (see section above); probe
-  the laptop webcam after migration and record its real max FPS/resolution
-  before writing the plan.
+- Camera-capability amendment: DONE — probe run 2026-12-24 (numbers in the
+  plan's probed-capabilities table); fps strategy settled as Option B
+  (per-camera adoption, slower camera threaded) per the user's 2026-12-24
+  choice.
