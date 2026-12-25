@@ -563,6 +563,10 @@ class GolfSwingAnalyzer:
             ball_present=ball_present)
         if event is not None:
             self.events.append(event)
+            # Idle backstop clock: reset on every detection event -- NOT on
+            # saved clips -- so a user who keeps swinging (even while clips
+            # are dropping) is never timed out.
+            self._last_detection_time = time.monotonic()
             if self.metrics_writer is not None:
                 self.metrics_writer.write_event(event,
                                                  emit_index=len(self.events) - 1)
@@ -599,6 +603,32 @@ class GolfSwingAnalyzer:
             self.save_swing_video()
             self.is_recording = False
     
+    def _batch_stop_reason(self):
+        """Why should the batch loop stop? None to keep going.
+
+        "complete": all batch_total clips saved. "idle": no detection event
+        for idle_timeout_s (the garage backstop; resets on every event in
+        _process_motion, not on saved clips).
+        """
+        if self.swings_saved >= self.batch_total:
+            return "complete"
+        idle_s = time.monotonic() - self._last_detection_time
+        if idle_s > self.idle_timeout_s:
+            return "idle"
+        return None
+
+    def _show_final_frame(self):
+        """Show the final count in the window for 2 s before cleanup closes it."""
+        if self.current_frame1 is None or self.current_frame2 is None:
+            return
+        frame = self.combine_frames_side_by_side(self.current_frame1.copy(),
+                                                 self.current_frame2.copy())
+        text = f"SWINGS {self.swings_saved}/{self.batch_total} COMPLETE"
+        cv2.putText(frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1,
+                    (0, 255, 255), 2)
+        cv2.imshow("Golf Swing Analyzer", frame)
+        cv2.waitKey(2000)
+
     def run(self, display=True, duration=None):
         """
         Run the golf swing analyzer.
@@ -619,6 +649,14 @@ class GolfSwingAnalyzer:
         next_heartbeat = self.epoch_time + 1.0
         hb_base_frame = self.frame_count
         hb_base_time = self.epoch_time
+        if self.batch_total > 0:
+            # Spec: batch status is on-screen; run_analyzer.py already
+            # rejects --batch with --no-display, so forcing display here is
+            # belt-and-suspenders for direct API callers.
+            display = True
+            self.batch_dir = self._make_batch_dir()
+            self._last_detection_time = time.monotonic()
+            print(f"Batch mode: capturing {self.batch_total} swings -> {self.batch_dir}")
 
         try:
             self.initialize_cameras()
@@ -650,6 +688,14 @@ class GolfSwingAnalyzer:
                     print(f"Duration limit ({duration:g}s) reached; stopping.")
                     break
 
+                # Batch end conditions (checked after the deadline so an
+                # explicit duration still ends the session on its own terms).
+                if self.batch_total > 0:
+                    reason = self._batch_stop_reason()
+                    if reason is not None:
+                        print(f"Batch session {reason}; stopping.")
+                        break
+
                 # Heartbeat: liveness + fps measured over the last 1 s window.
                 if (self.metrics_writer is not None
                         and current_time >= next_heartbeat):
@@ -677,7 +723,11 @@ class GolfSwingAnalyzer:
                             self.current_frame1, self.current_frame2)
                         
                         # Add status text
-                        status = "RECORDING" if self.is_recording else "MONITORING"
+                        if self.batch_total > 0:
+                            mode = "RECORDING" if self.is_recording else "MONITORING"
+                            status = f"SWINGS {self.swings_saved}/{self.batch_total}  {mode}"
+                        else:
+                            status = "RECORDING" if self.is_recording else "MONITORING"
                         color = (0, 0, 255) if self.is_recording else (0, 255, 0)
                         cv2.putText(display_frame, status, (10, 30), 
                                   cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
@@ -691,9 +741,16 @@ class GolfSwingAnalyzer:
                 else:
                     # Small delay when not displaying
                     time.sleep(1.0 / self.fps)
-                    
+
+            if self.batch_total > 0 and display:
+                self._show_final_frame()
+
         finally:
             self.cleanup()
+            # Summary AFTER cleanup so a clip saved mid-stop (q / Ctrl-C /
+            # idle) is already counted in saved_paths.
+            if self.batch_total > 0:
+                self._finish_session()
     
     def cleanup(self):
         """Release resources."""

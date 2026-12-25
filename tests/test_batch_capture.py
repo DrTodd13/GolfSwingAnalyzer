@@ -106,3 +106,110 @@ def test_batch_rejects_zero(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         run_analyzer.main()
     assert exc.value.code == 2
+
+
+def _pipeline_analyzer(tmp_path, **attrs):
+    """Batch state + the detector/motion/buffer pieces the loop needs."""
+    ana = _batch_analyzer(tmp_path, **attrs)
+    ana.motion = MotionAnalyzer()
+    ana.detector = SwingDetector(fps=30)
+    ana.events = []
+    ana.buffer1 = deque(maxlen=150)
+    ana.buffer2 = deque(maxlen=150)
+    ana.current_frame1 = None
+    ana.current_frame2 = None
+    ana.frame_count = 0
+    ana.last_epoch_frame_count = 0
+    ana.metrics_writer = None
+    # run() prints these before anything else; __new__-built instances need
+    # them too (the brief's helper omitted them -> AttributeError at the
+    # "Monitoring cameras" print).
+    ana.camera1_id = 0
+    ana.camera2_id = 1
+    # _begin_swing_recording reads post_motion_frames directly; without it
+    # the first event in the run-loop test raises AttributeError.
+    ana.post_motion_frames = 60  # int(fps * post_swing_seconds=2)
+    return ana
+
+
+def _three_burst_frames(seed):
+    """660-frame 640x480 stream with bursts at frames 200-229, 400-429 and
+    600-629. 170-frame gaps clear SwingDetector's 3 s default cooldown
+    (90 frames at 30 fps).
+
+    Quiet frames carry per-frame 0/1 noise, exactly like _synthetic_frames:
+    without it their energy is exactly 0, the detector's rolling baseline is
+    0, and the quiet-gap credit that arms burst start can never accumulate
+    (smoothed < k2*baseline is impossible at baseline 0, and quiet frames
+    reset quiet_run instead) -> zero events, no clips.
+    """
+    rng = np.random.default_rng(seed)
+    base = np.full((480, 640, 3), 100, np.int16)
+    for i in range(660):
+        frame = base + rng.integers(0, 2, (480, 640, 3), np.int16)
+        if 200 <= i < 230 or 400 <= i < 430 or 600 <= i < 630:
+            frame[100:300, 200:400] = 64 if i % 2 == 0 else 224
+        yield frame.astype(np.uint8)
+
+
+def _clock(monkeypatch, start=0.0):
+    """Deterministic monotonic clock; advance via clock['t']."""
+    clock = {"t": float(start)}
+    monkeypatch.setattr(gsa.time, "monotonic", lambda: clock["t"])
+    return clock
+
+
+def test_batch_stop_reason(monkeypatch, tmp_path):
+    ana = _batch_analyzer(tmp_path, batch_total=5, idle_timeout_s=900.0)
+    clock = _clock(monkeypatch)
+    ana._last_detection_time = 0.0
+    assert ana._batch_stop_reason() is None
+    clock["t"] = 890.0
+    assert ana._batch_stop_reason() is None
+    clock["t"] = 901.0
+    assert ana._batch_stop_reason() == "idle"
+    ana.swings_saved = 5
+    clock["t"] = 100000.0
+    assert ana._batch_stop_reason() == "complete"  # complete wins over idle
+
+
+def test_idle_clock_resets_on_detection_event(monkeypatch, tmp_path):
+    # Spec: the idle clock resets on every detection event -- NOT on saved
+    # clips -- so an actively swinging user is never timed out.
+    ana = _pipeline_analyzer(tmp_path)
+    clock = _clock(monkeypatch)
+    ana._last_detection_time = None
+    for _ in range(200):
+        ana._process_motion(0.1)
+    assert ana._last_detection_time is None  # no event yet
+    clock["t"] = 100.0
+    for _ in range(30):
+        ana._process_motion(2.5)
+    clock["t"] = 200.0
+    for _ in range(30):
+        ana._process_motion(0.1)  # burst closes -> event fires
+    assert len(ana.events) == 1
+    assert ana._last_detection_time == 200.0
+
+
+def test_run_auto_stops_after_n_clips(monkeypatch, tmp_path):
+    # Fake caps, patched GUI, no initialize_cameras: the REAL run() loop
+    # must stop after batch_total clips even though the stream carries a
+    # third burst (broken auto-stop would save three). duration=10 is a
+    # no-hang backstop, not the expected exit.
+    ana = _pipeline_analyzer(tmp_path)
+    sess = tmp_path / "batch_run"
+    sess.mkdir()
+    ana.batch_total = 2
+    ana.batch_dir = str(sess)
+    ana.idle_timeout_s = 900.0
+    ana.initialize_cameras = lambda: None
+    ana._make_batch_dir = lambda: str(sess)
+    monkeypatch.setattr(cv2, "imshow", lambda *a, **k: None)
+    monkeypatch.setattr(cv2, "waitKey", lambda *a: 0)
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
+    ana.cap1 = _FakeCam(_three_burst_frames(3))
+    ana.cap2 = _FakeCam(_three_burst_frames(4))
+    ana.run(display=True, duration=10)
+    assert sorted(p.name for p in sess.glob("*.mp4")) == ["swing_01.mp4", "swing_02.mp4"]
+    assert (sess / "paths.txt").exists()
