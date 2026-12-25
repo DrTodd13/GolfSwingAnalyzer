@@ -88,3 +88,114 @@ def test_slow_camera_thread_parks_latest_frame():
     assert not ana._slow_thread.is_alive()
     with ana._slow_lock:
         assert ana._slow_frame is not None
+
+
+class _RecordingCap:
+    """Stand-in for cv2.VideoCapture that records opens and treats a
+    resolution change on an already-streaming capture as the crash it is.
+
+    Measured on the laptop (diag6): MSMF permanently breaks a capture when
+    set() reconfigures it after streaming started -- the next read() dies
+    with a Mat step assertion and no settle/retry repairs it. Any
+    set-after-read therefore raises cv2.error, so an implementation that
+    reconfigures a live capture fails loudly here instead of silently
+    corrupting the run on real hardware.
+    """
+
+    def __init__(self, camera_id, opens, fail_first_read=False):
+        self.camera_id = camera_id
+        self._w = None
+        self._h = None
+        self._streamed = False
+        self._fail_first_read = fail_first_read
+        self._failed = False
+        opens.append(self)
+
+    def isOpened(self):
+        return True
+
+    def set(self, prop, value):
+        if prop == gsa.cv2.CAP_PROP_FRAME_WIDTH:
+            self._w = value
+        elif prop == gsa.cv2.CAP_PROP_FRAME_HEIGHT:
+            self._h = value
+        if self._streamed:
+            raise gsa.cv2.error("set() on a streaming capture")
+
+    def read(self):
+        if self._fail_first_read and not self._failed:
+            self._failed = True
+            raise gsa.cv2.error("simulated refused mode")
+        self._streamed = True
+        return True, None
+
+    def release(self):
+        pass
+
+
+def _install_fake_capture(monkeypatch, opens, fail_first=False):
+    """Point gsa.cv2.VideoCapture at _RecordingCap and count opens."""
+    def _factory(camera_id):
+        return _RecordingCap(camera_id, opens, fail_first_read=fail_first and len(opens) == 0)
+    monkeypatch.setattr(gsa.cv2, "VideoCapture", _factory)
+
+
+def test_probe_reopens_fresh_capture_per_candidate(monkeypatch):
+    # Regression (laptop-measured): the old single-capture probe reconfigured
+    # the live capture for the 720p candidate AFTER it had streamed frames,
+    # which MSMF turns into a permanent read crash. The probe must test every
+    # candidate on a FRESH capture. Constant 30 fps on every mode: the fps tie
+    # breaks to the larger frame (1280x720, the last candidate probed), so the
+    # live capture is returned directly -- exactly two opens, no re-set.
+    opens = []
+    _install_fake_capture(monkeypatch, opens)
+    monkeypatch.setattr(gsa, "_measure_sustained_fps", lambda cap, duration_s=1.0: 30.0)
+
+    cap, best = gsa._probe_resolution_fps(1, (640, 480))
+
+    assert best == ((1280, 720), 30.0)
+    assert len(opens) == 2, "each candidate must be probed on a fresh capture"
+    assert [(c._w, c._h) for c in opens] == [(640, 480), (1280, 720)]
+    # The returned capture is the winning candidate's own live stream.
+    assert cap is opens[1]
+    assert cap._w == 1280 and cap._h == 720
+    assert cap._streamed
+
+
+def test_probe_reopens_at_winning_mode_when_it_was_not_last(monkeypatch):
+    # 640x480 delivers 30 fps but 1280x720 only 20, so the winner is the FIRST
+    # candidate while the live capture is from the LAST. The probe must reopen
+    # a fresh capture at the winning mode rather than reconfigure the streaming
+    # 720p one (which MSMF crashes) -- three opens, no set-after-read.
+    opens = []
+    _install_fake_capture(monkeypatch, opens)
+
+    def _fps_by_mode(cap, duration_s=1.0):
+        return 30.0 if (cap._w, cap._h) == (640, 480) else 20.0
+
+    monkeypatch.setattr(gsa, "_measure_sustained_fps", _fps_by_mode)
+
+    cap, best = gsa._probe_resolution_fps(1, (640, 480))
+
+    assert best == ((640, 480), 30.0)
+    assert len(opens) == 3, "two candidates + one reopen at the winning mode"
+    assert cap._w == 640 and cap._h == 480
+    assert cap._streamed, "reopened capture must be verified with a real read"
+
+
+def test_probe_skips_candidate_whose_read_raises(monkeypatch):
+    # A driver that refuses a mode can make the verification read raise
+    # cv2.error (what the failed stream selection looks like from here). The
+    # probe must treat it as a rejected candidate and continue on a fresh
+    # capture instead of crashing the whole run. Only 720p applies here, so
+    # it is both the winner and the last candidate: returned live, two opens.
+    opens = []
+    _install_fake_capture(monkeypatch, opens, fail_first=True)
+    monkeypatch.setattr(gsa, "_measure_sustained_fps", lambda cap, duration_s=1.0: 30.0)
+
+    cap, best = gsa._probe_resolution_fps(1, (640, 480))
+
+    assert best == ((1280, 720), 30.0)
+    assert len(opens) == 2
+    assert cap is opens[1]
+    assert not opens[0]._streamed, "the failing candidate must never have streamed"

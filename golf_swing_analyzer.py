@@ -54,37 +54,80 @@ def _best_probe(results: list[tuple[tuple[int, int], float]]) -> tuple[tuple[int
     return max(results, key=lambda r: (r[1], r[0][0] * r[0][1]))
 
 
-def _probe_resolution_fps(capture: cv2.VideoCapture,
-                          target_resolution: tuple[int, int]) -> tuple[tuple[int, int], float] | None:
-    """Probe `capture` for its best (resolution, sustained fps) mode.
+def _probe_resolution_fps(camera_id: int,
+                          target_resolution: tuple[int, int]) -> tuple[cv2.VideoCapture, tuple[tuple[int, int], float]] | None:
+    """Probe camera `camera_id` for its best (resolution, sustained fps) mode.
 
     Tries the config target first, then 1280x720: frame rate takes
     precedence over resolution, and the alt exists because laptop webcams
-    often deliver a lower fps at the config target (measured: front cam
-    20.0 fps at 640x480 vs 30.1 at 1280x720). Candidates the driver
-    refuses (first read after set fails) are skipped. Returns None if no
-    candidate applied. The cap is left set to the chosen resolution so the
-    delivered frames match what is reported.
+    often deliver a lower fps at the config target. Returns the LIVE
+    capture already set to the winning mode, plus the measurement -- or
+    None if no candidate applied.
+
+    Every candidate is tested on a FRESH capture, and set() is never
+    called on a capture that has already streamed. That is a hard
+    constraint on this machine, not a style choice: MSMF (the Windows
+    laptop's driver) permanently breaks a capture when its resolution is
+    reconfigured mid-stream -- the failed stream selection (4x "initStream
+    Failed to select stream 0" warnings) leaves the frame buffers
+    inconsistent, and every subsequent read() dies with a Mat step
+    assertion regardless of settle time (measured: diag6 -- retries at
+    0.25 s, 0.5 s and 1.0 s all crashed identically). The capture handed
+    back to the caller has therefore only ever streamed at the mode it
+    reports, so the delivered frames match the reported resolution.
     """
     candidates = [target_resolution]
     if (1280, 720) != target_resolution:
         candidates.append((1280, 720))
     results = []
+    live = None        # capture currently open, streaming a probed mode
+    live_mode = None   # resolution `live` is set to (None when live is None)
     for w, h in candidates:
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        ok, _ = capture.read()  # one frame applies the mode and verifies it
-        if not ok:
+        if live is not None:
+            live.release()
+            live = None
+            live_mode = None
+        cap = cv2.VideoCapture(camera_id)
+        if not cap.isOpened():
             continue
-        fps = _measure_sustained_fps(capture, duration_s=1.0)
-        if fps > 0:
-            results.append(((w, h), fps))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        try:
+            ok, _ = cap.read()  # one frame applies the mode and verifies it
+        except cv2.error:
+            ok = False  # driver refused the mode; treat like a failed read
+        if not ok:
+            cap.release()
+            continue
+        fps = _measure_sustained_fps(cap, duration_s=1.0)
+        if fps <= 0:
+            cap.release()
+            continue
+        results.append(((w, h), fps))
+        live = cap
+        live_mode = (w, h)
     if not results:
         return None
     best = _best_probe(results)
-    capture.set(cv2.CAP_PROP_FRAME_WIDTH, best[0][0])
-    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, best[0][1])
-    return best
+    if live_mode != best[0]:
+        # The winning mode was probed on an earlier candidate whose capture
+        # was released; reopen once at that mode instead of reconfiguring
+        # the streaming one (mid-stream set() is the crash above).
+        if live is not None:
+            live.release()
+        live = cv2.VideoCapture(camera_id)
+        if not live.isOpened():
+            return None
+        live.set(cv2.CAP_PROP_FRAME_WIDTH, best[0][0])
+        live.set(cv2.CAP_PROP_FRAME_HEIGHT, best[0][1])
+        try:
+            ok, _ = live.read()
+        except cv2.error:
+            ok = False
+        if not ok:
+            live.release()
+            return None
+    return live, best
 
 
 class GolfSwingAnalyzer:
@@ -204,17 +247,17 @@ class GolfSwingAnalyzer:
         the two rates differ, the slower camera is handed to a background
         thread (Option B) so the loop runs at the faster rate.
         """
-        self.cap1 = cv2.VideoCapture(self.camera2_id)  # front view
-        self.cap2 = cv2.VideoCapture(self.camera1_id)  # back view
-        if not self.cap1.isOpened():
-            raise RuntimeError(f"Cannot open camera {self.camera2_id}")
-        if not self.cap2.isOpened():
-            raise RuntimeError(f"Cannot open camera {self.camera1_id}")
-
-        probe1 = _probe_resolution_fps(self.cap1, self.resolution_camera1)
-        probe2 = _probe_resolution_fps(self.cap2, self.resolution_camera2)
-        if probe1 is None or probe2 is None:
-            raise RuntimeError("Camera probe found no usable resolution/FPS mode")
+        # Each probe opens and returns its own live capture (front view from
+        # camera2_id, back view from camera1_id -- config comments are stale).
+        # The camera is never reconfigured mid-stream; see _probe_resolution_fps.
+        probed1 = _probe_resolution_fps(self.camera2_id, self.resolution_camera1)
+        if probed1 is None:
+            raise RuntimeError(f"Camera {self.camera2_id} probe found no usable resolution/FPS mode")
+        self.cap1, probe1 = probed1
+        probed2 = _probe_resolution_fps(self.camera1_id, self.resolution_camera2)
+        if probed2 is None:
+            raise RuntimeError(f"Camera {self.camera1_id} probe found no usable resolution/FPS mode")
+        self.cap2, probe2 = probed2
         self.resolution_camera1 = probe1[0]
         self.resolution_camera2 = probe2[0]
         print(f"Camera {self.camera2_id} (front): "
