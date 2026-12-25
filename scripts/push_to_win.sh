@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${1:-drtod@192.168.1.13}"
-WIN_DIR='C:\dev\GolfSwingAnalyzer'
+WIN_DIR='C:\Users\drtod\Documents\github\GolfSwingAnalyzer'
 
 cd "$REPO"
 
