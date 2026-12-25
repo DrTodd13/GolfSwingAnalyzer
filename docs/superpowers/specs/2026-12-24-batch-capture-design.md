@@ -1,6 +1,6 @@
 # Batch Capture Mode — Design
 
-Date: 2026-12-24 · Status: pending approval · Size: small change
+Date: 2026-12-24 · Status: approved (amended same day: canonical path + camera capability) · Size: small change
 
 ## Intent
 
@@ -41,10 +41,15 @@ entirely.
   save logic; do not duplicate it.
 - The cv2 display window requires an interactive user session; batch mode is
   user-launched locally by design.
-- Python environment: venvs embed absolute paths, so if the repo moved (an
-  earlier location was `C:\dev\GolfSwingAnalyzer`), the venv may need to be
-  recreated on the laptop. The launcher must use a working interpreter;
-  verify during implementation.
+- Canonical laptop path is `C:\Users\drtod\Documents\github\GolfSwingAnalyzer`
+  (user, 2026-12-24: "Never use `C:\dev\GolfSwingAnalyzer` again"). The old
+  location is deprecated: it held the synced working tree (not a git repo), a
+  venv, and test artifacts (`runs/`, two e2e swing clips in `output/`).
+- Migration (2026-12-24): the new checkout (was 7 commits behind `main`)
+  fast-forwarded from GitHub `origin/main`; artifacts moved from `C:\dev`;
+  venv recreated at the new location (venvs embed absolute paths — never move
+  one); `C:\dev\GolfSwingAnalyzer` removed after verification. `scripts/
+  push_to_win.sh` and README paths updated to the new location.
 - Garage detection confidence may differ from the e2e run (0.75–0.76 on the
   laptop webcam). The existing 5 s cooldown plus re-swing is the tolerance
   mechanism; no threshold tuning in this design.
@@ -83,6 +88,35 @@ with the user's choice of local batch.
   `run_analyzer.py --batch 5`. Created and verified on the laptop during
   implementation.
 
+## Camera capability (amended 2026-12-24, per user instruction)
+
+The user replaced the wrong webcam with the correct one and wants the program
+to use it to its utmost, preferring higher frame rates. The current
+`initialize_cameras()` already probes (sets `CAP_PROP_FRAME_WIDTH/HEIGHT` to
+10000 and `CAP_PROP_FPS` to 1000, reads the negotiated values back) but keeps
+`self.fps` at the config value (30). Consequence seen in the e2e run: frames
+arrive at the camera's negotiated rate while `cv2.VideoWriter` and the
+headless pacing sleep are driven by 30 → clip playback speed is wrong
+(~12.7 fps actual vs 30 configured).
+
+Amendment:
+
+- After probing, adopt the measured capabilities: set `self.fps` to the
+  highest FPS the cameras actually sustain. The side-by-side writer uses one
+  rate for both streams, so use the min of the two measured maxes — written
+  clips then play at real speed.
+- Frame rate takes precedence over resolution (user's emphasis): if the
+  driver's max resolution caps FPS below the configured target, probe the
+  resolution×FPS tradeoff and pick the highest sustained FPS at a sane
+  resolution rather than the largest frame.
+- Print measured capabilities (resolution + FPS per camera) at startup so the
+  session log records what the hardware actually gave.
+- Detection constants are seconds-based (buffer, cooldown, post-roll) and
+  stay FPS-independent; the pre-roll ring buffer grows with FPS
+  (frames = fps × seconds), which is acceptable.
+- `config.py`'s `FPS`/`RESOLUTION_*` become targets/fallbacks that probing
+  overrides. `config.py` is laptop-owned (deliberately not synced).
+
 ## Builder's remaining work
 
 - Counter mechanism (callback vs. return-value check in the save path) —
@@ -91,3 +125,6 @@ with the user's choice of local batch.
 - Whether `run_batch.bat` is committed to the repo or created only on the
   laptop — I lean toward committing it (lives in the repo, documents the entry
   point) using relative paths so it survives moves.
+- Camera-capability amendment: adopt measured FPS (see section above); probe
+  the laptop webcam after migration and record its real max FPS/resolution
+  before writing the plan.
