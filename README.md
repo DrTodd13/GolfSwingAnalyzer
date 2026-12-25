@@ -64,6 +64,16 @@ Edit `config.py` to customize:
 - Press `q` to quit the application
 - Videos are automatically saved to the `output/` directory
 
+### Batch Capture Mode
+
+On the Windows laptop, double-click `run_batch.bat`. It captures 5 swings into
+`output\batch_<YYYYMMDD_HHMMSS>\swing_01.mp4`, `swing_02.mp4`, …:
+
+- The on-screen window shows `SWINGS n/5`
+- At session end: a console summary plus `paths.txt` listing every clip path
+- Stop early with `q` or Ctrl-C — an in-progress clip is still saved
+- A 15-minute no-swing idle backstop ends an idle session automatically
+
 ## Running on the Windows Execution Host
 
 The Linux repo is the single source of truth; the Windows laptop
@@ -156,6 +166,7 @@ GolfSwingAnalyzer/
 ├── golf_swing_analyzer.py  # Main application class
 ├── config.py               # Configuration settings
 ├── run_analyzer.py         # Example runner script
+├── run_batch.bat           # Batch capture launcher (Windows, 5 swings)
 ├── requirements.txt        # Python dependencies
 ├── README.md              # This file
 └── output/                # Generated video clips (created automatically)

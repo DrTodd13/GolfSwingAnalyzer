@@ -21,7 +21,7 @@ cd "$REPO"
 # Without this, every file lands in C:\Users\<user>\ (hit this once already).
 tar czf - \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
-  golf_swing_analyzer.py swing_detection.py run_analyzer.py metrics_writer.py \
+  golf_swing_analyzer.py swing_detection.py run_analyzer.py metrics_writer.py run_batch.bat \
   requirements.txt README.md tests/ \
   | ssh -o BatchMode=yes "$TARGET" "cd /d $WIN_DIR && tar xzf -"
 
