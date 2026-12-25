@@ -9,6 +9,7 @@ from collections import deque
 from datetime import datetime
 import os
 import time
+import threading
 from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector
 try:
     import tkinter as tk
@@ -17,6 +18,74 @@ except ImportError:
     # detection and clip saving don't need a display, so degrade instead of
     # failing at import (the __init__ below falls back to a width).
     tk = None
+
+# Garage backstop: stop a batch session that sees no detection event for
+# this long. Spec decision: 15 minutes; overridable via self.idle_timeout_s.
+IDLE_TIMEOUT_SECONDS = 15 * 60
+
+# How long _read_frame waits for the threaded slow camera's FIRST frame
+# before treating the read as failed. One frame period at the slowest
+# supported rate is ~100 ms, so 2 s is generous, and the wait is paid at
+# most once (after the first park the Event stays set).
+_SLOW_FIRST_FRAME_TIMEOUT = 2.0
+
+
+def _measure_sustained_fps(capture: cv2.VideoCapture, duration_s: float = 1.0) -> float:
+    """Measure the camera's actual frame delivery rate.
+
+    CAP_PROP_FPS readback is useless (returns 1000 after set(..., 1000)),
+    so the only truth is the delivery rate: read() blocks until a frame is
+    available, so counting frames over a perf_counter wall-clock window
+    gives the rate the camera actually sustains.
+    """
+    t0 = time.perf_counter()
+    count = 0
+    while time.perf_counter() < t0 + duration_s:
+        ok, _ = capture.read()
+        if not ok:
+            break
+        count += 1
+    elapsed = time.perf_counter() - t0
+    return count / elapsed if elapsed > 0 else 0.0
+
+
+def _best_probe(results: list[tuple[tuple[int, int], float]]) -> tuple[tuple[int, int], float]:
+    """Highest sustained fps wins; tie -> larger frame (more detection detail)."""
+    return max(results, key=lambda r: (r[1], r[0][0] * r[0][1]))
+
+
+def _probe_resolution_fps(capture: cv2.VideoCapture,
+                          target_resolution: tuple[int, int]) -> tuple[tuple[int, int], float] | None:
+    """Probe `capture` for its best (resolution, sustained fps) mode.
+
+    Tries the config target first, then 1280x720: frame rate takes
+    precedence over resolution, and the alt exists because laptop webcams
+    often deliver a lower fps at the config target (measured: front cam
+    20.0 fps at 640x480 vs 30.1 at 1280x720). Candidates the driver
+    refuses (first read after set fails) are skipped. Returns None if no
+    candidate applied. The cap is left set to the chosen resolution so the
+    delivered frames match what is reported.
+    """
+    candidates = [target_resolution]
+    if (1280, 720) != target_resolution:
+        candidates.append((1280, 720))
+    results = []
+    for w, h in candidates:
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        ok, _ = capture.read()  # one frame applies the mode and verifies it
+        if not ok:
+            continue
+        fps = _measure_sustained_fps(capture, duration_s=1.0)
+        if fps > 0:
+            results.append(((w, h), fps))
+    if not results:
+        return None
+    best = _best_probe(results)
+    capture.set(cv2.CAP_PROP_FRAME_WIDTH, best[0][0])
+    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, best[0][1])
+    return best
+
 
 class GolfSwingAnalyzer:
     """
@@ -67,6 +136,9 @@ class GolfSwingAnalyzer:
         self.output_dir = output_dir
         self.buffer_seconds = buffer_seconds
         self.cooldown_seconds = cooldown_seconds
+        # Stored because _adopt_measured_capabilities needs it: post-roll
+        # frames are recomputed from the measured fps, not the config target.
+        self.post_swing_seconds = post_swing_seconds
         self.motion_threshold = motion_threshold
         self.fps = fps
         self.resolution_camera1 = resolution_camera1
@@ -123,49 +195,55 @@ class GolfSwingAnalyzer:
     #    self.roi_box = (x1, y1, x2, y2)
 
     def initialize_cameras(self):
-        """Initialize both cameras with proper settings."""
-        self.cap1 = cv2.VideoCapture(self.camera2_id)  # Use better camera as front
-        self.cap2 = cv2.VideoCapture(self.camera1_id)
-        
-        do_max = True
-        if do_max:
-            self.cap1.set(cv2.CAP_PROP_FRAME_WIDTH, 10000)
-            self.cap1.set(cv2.CAP_PROP_FRAME_HEIGHT, 10000)
-            self.cap1.set(cv2.CAP_PROP_FPS, 1000)
-            max_width1 = int(self.cap1.get(cv2.CAP_PROP_FRAME_WIDTH))
-            max_height1 = int(self.cap1.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            max_fps1 = int(self.cap1.get(cv2.CAP_PROP_FPS))
-            print(f"Max resolution1: {max_width1}x{max_height1} {max_fps1}")
+        """Open both cameras, probe the resolution x fps tradeoff, and adopt
+        the measured capabilities.
 
-            self.cap2.set(cv2.CAP_PROP_FRAME_WIDTH, 10000)
-            self.cap2.set(cv2.CAP_PROP_FRAME_HEIGHT, 10000)
-            self.cap2.set(cv2.CAP_PROP_FPS, 1000)
-            max_width2 = int(self.cap2.get(cv2.CAP_PROP_FRAME_WIDTH))
-            max_height2 = int(self.cap2.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            max_fps2 = int(self.cap2.get(cv2.CAP_PROP_FPS))
-            print(f"Max resolution1: {max_width2}x{max_height2} {max_fps2}")
-
-            self.resolution_camera1 = (max_width1, max_height1)
-            self.resolution_camera2 = (max_width2, max_height2)
-        else:
-            # Set camera properties for camera 1
-            self.cap1.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution_camera1[0])
-            self.cap1.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution_camera1[1])
-            self.cap1.set(cv2.CAP_PROP_FPS, self.fps)
-            
-            # Set camera properties for camera 2
-            self.cap2.set(cv2.CAP_PROP_FRAME_WIDTH, self.resolution_camera2[0])
-            self.cap2.set(cv2.CAP_PROP_FRAME_HEIGHT, self.resolution_camera2[1])
-            self.cap2.set(cv2.CAP_PROP_FPS, self.fps)
-        
-        # Verify cameras are opened
+        Everything fps-derived -- buffers, post-roll, the detector's frame
+        gates -- is sized from the rate the hardware actually delivers, not
+        the config target. Frame rate takes precedence over resolution. When
+        the two rates differ, the slower camera is handed to a background
+        thread (Option B) so the loop runs at the faster rate.
+        """
+        self.cap1 = cv2.VideoCapture(self.camera2_id)  # front view
+        self.cap2 = cv2.VideoCapture(self.camera1_id)  # back view
         if not self.cap1.isOpened():
-            raise RuntimeError(f"Cannot open camera {self.camera1_id}")
-        if not self.cap2.isOpened():
             raise RuntimeError(f"Cannot open camera {self.camera2_id}")
-        
-        print(f"Cameras initialized: {self.camera1_id} and {self.camera2_id}")
+        if not self.cap2.isOpened():
+            raise RuntimeError(f"Cannot open camera {self.camera1_id}")
 
+        probe1 = _probe_resolution_fps(self.cap1, self.resolution_camera1)
+        probe2 = _probe_resolution_fps(self.cap2, self.resolution_camera2)
+        if probe1 is None or probe2 is None:
+            raise RuntimeError("Camera probe found no usable resolution/FPS mode")
+        self.resolution_camera1 = probe1[0]
+        self.resolution_camera2 = probe2[0]
+        print(f"Camera {self.camera2_id} (front): "
+              f"{probe1[0][0]}x{probe1[0][1]} @ {probe1[1]:.1f} fps measured")
+        print(f"Camera {self.camera1_id} (back): "
+              f"{probe2[0][0]}x{probe2[0][1]} @ {probe2[1]:.1f} fps measured")
+        self._adopt_measured_capabilities([probe1[1], probe2[1]])
+        if probe1[1] != probe2[1]:
+            # Option B: the SLOWER camera runs on a background thread so the
+            # loop runs at the FASTER rate (the writer's fps too). Equal rates
+            # → no thread; both cameras are read blocking, as before.
+            slow_cap = self.cap2 if probe1[1] > probe2[1] else self.cap1
+            self._slow_cap = slow_cap
+            self._slow_stop = threading.Event()
+            self._slow_ready = threading.Event()
+            self._slow_frame = None
+            self._slow_lock = threading.Lock()
+            self._slow_thread = threading.Thread(
+                target=self._slow_camera_loop, args=(slow_cap,), daemon=True)
+            self._slow_thread.start()
+            print(f"Composite fps: {self.fps:.1f} (faster camera); "
+                  f"slower camera threaded @ {min(probe1[1], probe2[1]):.1f} fps")
+        else:
+            print(f"Adopted fps: {self.fps:.1f} (both cameras same rate)")
+
+        # ROI box percentages -> pixels at the chosen resolutions. These
+        # lines are verbatim from the old initialize_cameras() (L169-174);
+        # the old do_max block and its duplicate mislabeled "Max resolution"
+        # print are gone with this rewrite.
         center_x = int(self.resolution_camera1[0] * self.roi_box[0])
         center_y = int(self.resolution_camera1[1] * self.roi_box[1])
         self.roi_box = (center_x - int((self.resolution_camera1[0] * self.roi_box[2]) / 2),
@@ -173,6 +251,77 @@ class GolfSwingAnalyzer:
                         center_x + int((self.resolution_camera1[0] * self.roi_box[2]) / 2),
                         center_y + int((self.resolution_camera1[1] * self.roi_box[3]) / 2))
         print(self.roi_box)
+
+    def _adopt_measured_capabilities(self, measured_rates: list[float]) -> None:
+        """Adopt the cameras' actual sustained rates so buffers, post-roll,
+        detector gates and the clip writer all agree with the hardware.
+
+        The composite writer runs at the FASTER camera's rate (Option B); the
+        slower camera is threaded elsewhere (initialize_cameras) so the loop
+        is never rate-limited by it. Zero measurements (camera died mid-probe)
+        are ignored; if nothing measured positive, the config target is kept.
+        """
+        positives = [r for r in measured_rates if r > 0]
+        if not positives:
+            return
+        self.fps = max(positives)
+        buffer_size = int(self.buffer_seconds * self.fps)
+        # deque.maxlen is read-only; the buffers are empty here (adoption runs
+        # before the loop), so recreating them drops nothing.
+        self.buffer1 = deque(maxlen=buffer_size)
+        self.buffer2 = deque(maxlen=buffer_size)
+        self.post_motion_frames = int(self.post_swing_seconds * self.fps)
+        # Fresh detector at the adopted rate; no frames processed yet
+        # (initialize_cameras runs before the loop), so nothing is lost.
+        self.detector = SwingDetector(fps=self.fps, cooldown_sec=self.cooldown_seconds)
+
+    def _slow_camera_loop(self, cap):
+        """Background thread body: read `cap` as fast as it delivers and park
+        each frame in the slot the run loop reads from.
+
+        Only runs while _slow_stop is unset. read() blocks at the camera's own
+        rate, so this thread paces itself and the main loop never waits on it.
+        A dead camera breaks the thread; the slot keeps its last good frame, so
+        the loop degrades (stale pane) instead of crashing.
+        """
+        while not self._slow_stop.is_set():
+            try:
+                ok, frame = cap.read()
+            except Exception as e:  # cap released under us; keep the slot
+                print(f"Slow camera thread stopped: {e}")
+                break
+            if not ok:
+                break
+            with self._slow_lock:
+                self._slow_frame = frame.copy()
+            self._slow_ready.set()
+
+    def _read_frame(self, cap):
+        """Read `cap`, or take the threaded slow camera's latest frame.
+
+        The slow camera is owned by its background thread; the run loop must
+        never read that cap directly (two readers on one capture race and drop
+        frames). Legacy and __new__-built instances (which never call
+        initialize_cameras) have no thread state, so the getattr defaults fall
+        back to a blocking read -- that keeps the legacy e2e test working.
+
+        If the thread has not parked a frame yet (startup race), wait up to
+        _SLOW_FIRST_FRAME_TIMEOUT for its first frame rather than reporting a
+        spurious failure: run()'s priming reads and the first process_frame
+        call happen immediately after initialize_cameras starts the thread,
+        and run() BREAKS the loop on a failed read -- one spurious (False,
+        None) would end the session. After the first park the Event stays set,
+        so the wait is never paid again.
+        """
+        thread = getattr(self, "_slow_thread", None)
+        if (thread is not None and thread.is_alive()
+                and getattr(self, "_slow_cap", None) is cap):
+            if not self._slow_ready.wait(timeout=_SLOW_FIRST_FRAME_TIMEOUT):
+                return (False, None)
+            with self._slow_lock:
+                frame = self._slow_frame
+            return (frame is not None, frame.copy() if frame is not None else None)
+        return cap.read()
     
     def combine_frames_side_by_side(self, frame1, frame2):
         """
@@ -240,9 +389,11 @@ class GolfSwingAnalyzer:
         
     def process_frame(self):
         """Process a single frame from both cameras."""
-        # Read frames
-        ret1, frame1 = self.cap1.read()
-        ret2, frame2 = self.cap2.read()
+        # Read frames. The threaded slow camera is served from the background
+        # thread's slot (_read_frame); the fast camera (or both, when no
+        # thread runs) is read blocking, which paces the loop.
+        ret1, frame1 = self._read_frame(self.cap1)
+        ret2, frame2 = self._read_frame(self.cap2)
 
         if not ret1 or not ret2:
             print("Failed to read from cameras")
@@ -363,8 +514,11 @@ class GolfSwingAnalyzer:
             print(f"Monitoring cameras {self.camera1_id} and {self.camera2_id}...")
             print(f"Output directory: {self.output_dir}")
 
-            ret1, frame1 = self.cap1.read()
-            ret2, frame2 = self.cap2.read()
+            # Priming reads for the frame-size prints below. Under Option B
+            # one cap is owned by its background thread; _read_frame waits
+            # for that thread's first frame instead of racing it on the cap.
+            ret1, frame1 = self._read_frame(self.cap1)
+            ret2, frame2 = self._read_frame(self.cap2)
             if ret1:
                 print(f"Camera 1 frame size: {frame1.shape}")  # (height, width, channels)
             if ret2:
@@ -431,6 +585,17 @@ class GolfSwingAnalyzer:
     
     def cleanup(self):
         """Release resources."""
+        # Stop the slower camera's thread BEFORE releasing any cap: a thread
+        # blocked in cap.read() after release crashes the process. The thread
+        # checks _slow_stop between reads, so the join takes at most one frame
+        # period. The getattr default keeps __new__-built instances (no
+        # thread) safe.
+        thread = getattr(self, "_slow_thread", None)
+        if thread is not None:
+            self._slow_stop.set()
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                print("Warning: slow camera thread did not stop before cap release")
         # Stream ended mid post-roll (e.g. Ctrl-C): save the partial clip
         # instead of dropping the detected swing. run() calls cleanup() in
         # its finally block, so this also covers crashes.
