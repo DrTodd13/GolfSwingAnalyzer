@@ -195,8 +195,11 @@ def test_idle_clock_resets_on_detection_event(monkeypatch, tmp_path):
 def test_run_auto_stops_after_n_clips(monkeypatch, tmp_path):
     # Fake caps, patched GUI, no initialize_cameras: the REAL run() loop
     # must stop after batch_total clips even though the stream carries a
-    # third burst (broken auto-stop would save three). duration=10 is a
-    # no-hang backstop, not the expected exit.
+    # third burst (broken auto-stop would save three). duration is a
+    # no-hang backstop, not the expected exit: the finite stream ends by
+    # itself (reads -> False -> break). 60 s because Windows-class
+    # hardware processes the 660-frame stream in ~13 s (Defender,
+    # VideoWriter), and a 10 s backstop raced clip 2 there.
     ana = _pipeline_analyzer(tmp_path)
     sess = tmp_path / "batch_run"
     sess.mkdir()
@@ -210,6 +213,6 @@ def test_run_auto_stops_after_n_clips(monkeypatch, tmp_path):
     monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
     ana.cap1 = _FakeCam(_three_burst_frames(3))
     ana.cap2 = _FakeCam(_three_burst_frames(4))
-    ana.run(display=True, duration=10)
+    ana.run(display=True, duration=60)
     assert sorted(p.name for p in sess.glob("*.mp4")) == ["swing_01.mp4", "swing_02.mp4"]
     assert (sess / "paths.txt").exists()
