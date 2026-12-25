@@ -144,11 +144,19 @@ class GolfSwingAnalyzer:
     # disables logging. Class-level default so __new__-built test instances
     # don't AttributeError when a method checks it before __init__ ran.
     metrics_writer = None
+    # Batch-capture defaults (Task 2). Class-level so __new__-built test
+    # instances get them without __init__ running, matching the convention
+    # above. Invariant: batch_dir is not None => saved_paths is a list
+    # (only run()/tests set both together).
+    batch_total = 0
+    batch_dir = None
+    swings_saved = 0
+    saved_paths = None
     
     def __init__(self, camera1_id=0, camera2_id=1, output_dir="output", 
                  buffer_seconds=5, cooldown_seconds=3, motion_threshold=500,
                  fps=30, resolution_camera1=(640, 480), resolution_camera2=(640, 480), 
-                 post_swing_seconds=2, roi_box=(0.5, 0.8, 0.05, 0.1), downscale_factor=0.3,
+                 post_swing_seconds=2, batch_count=0, roi_box=(0.5, 0.8, 0.05, 0.1), downscale_factor=0.3,
                  metrics_writer=None):
 #                 post_swing_seconds=2, roi_box=(int((640/2)-80),int(480-150),int((640/2)+80),int(480 - 1)), downscale_factor=0.3):
 #                 post_swing_seconds=2, roi_box=(int((640/2)-35),int(480-100),int((640/2)+35),int(480 - 30)), downscale_factor=0.3):
@@ -166,6 +174,8 @@ class GolfSwingAnalyzer:
             resolution_camera1: Tuple of (width, height) for camera 1 resolution
             resolution_camera2: Tuple of (width, height) for camera 2 resolution
             post_swing_seconds: Seconds to record after motion stops
+            batch_count: Number of swings to capture in batch mode (0 =
+                unlimited legacy monitoring; >=1 arms a per-session directory)
             roi_box: starts off as (center of box x as % of screen width,
                                     center of box y as % of screen width,
                                     width of box as percentage of screen width,
@@ -219,6 +229,16 @@ class GolfSwingAnalyzer:
         self.roi_box = roi_box  # Region of interest box (x, y, w, h)
         self.downscale_factor = downscale_factor  # Factor to downscale frames for processing
         self.metrics_writer = metrics_writer  # JSONL sink; None disables
+        # Batch-capture state (Task 2). batch_total=0 keeps the legacy
+        # unlimited-monitoring behavior; >=1 arms batch mode. idle_timeout_s
+        # and _last_detection_time backstop an idle garage session: run()
+        # enforces them; both None disable the backstop.
+        self.batch_total = batch_count
+        self.swings_saved = 0
+        self.saved_paths = []
+        self.batch_dir = None
+        self.idle_timeout_s = IDLE_TIMEOUT_SECONDS
+        self._last_detection_time = None
         self.frame_count = 0
         self.last_epoch_frame_count = 0
         self.epoch_time = None
@@ -400,35 +420,84 @@ class GolfSwingAnalyzer:
         return combined
     
     def save_swing_video(self):
-        """Save the recorded swing as a video file."""
+        """Save the recorded swing as a video file.
+
+        Batch mode (batch_dir set): sequential names swing_01.mp4, ... in
+        the session directory; the counter advances ONLY here, after the
+        file is fully written, so an event whose clip never saved (early
+        stop) is never counted. Non-batch: timestamped names in output_dir
+        (unchanged legacy behavior).
+        """
         if not self.recording_frames1 or not self.recording_frames2:
             print("No frames to save")
             return
-        
-        # Generate filename with timestamp
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_path = os.path.join(self.output_dir, f"swing_{timestamp}.mp4")
-        
-        # Get frame dimensions
+        if self.batch_dir is not None:
+            n = self.swings_saved + 1
+            output_path = os.path.join(self.batch_dir, f"swing_{n:02d}.mp4")
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_path = os.path.join(self.output_dir, f"swing_{timestamp}.mp4")
+        print(f"Saving swing video to: {output_path}")
+
+        # Writer size comes from the COMBINED side-by-side frame (the code
+        # below writes exactly these), not a single camera frame.
         sample_frame = self.combine_frames_side_by_side(
-            self.recording_frames1[0], 
+            self.recording_frames1[0],
             self.recording_frames2[0]
         )
         height, width = sample_frame.shape[:2]
-        
-        # Create video writer
+
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         out = cv2.VideoWriter(output_path, fourcc, self.fps, (width, height))
-        
-        # Write frames
+
         for frame1, frame2 in zip(self.recording_frames1, self.recording_frames2):
             combined = self.combine_frames_side_by_side(frame1, frame2)
             out.write(combined)
-        
+
         out.release()
-        
+
         duration = len(self.recording_frames1) / self.fps
-        print(f"Saved swing video: {output_path} ({duration:.2f} seconds, {len(self.recording_frames1)} frames)")
+        print(f"Saved swing video: {output_path} ({duration:.2f} seconds, "
+              f"{len(self.recording_frames1)} frames)")
+        if self.batch_dir is not None:
+            # Counter commits after the write, not before: a failed or
+            # truncated write must not claim a captured swing.
+            self.swings_saved = n
+            self.saved_paths.append(output_path)
+            print(f"Swing {n}/{self.batch_total} saved")
+
+    def _make_batch_dir(self):
+        """Create and return output/batch_YYYYMMDD_HHMMSS/ for this session.
+
+        Uniquified on collision: two sessions started in the same second
+        (crash, then immediate retry) would otherwise share one directory
+        and overwrite each other's swing_NN.mp4.
+        """
+        base = os.path.join(self.output_dir,
+                            f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+        path, suffix = base, 2
+        while os.path.exists(path):
+            path = f"{base}_{suffix}"
+            suffix += 1
+        os.makedirs(path)
+        return path
+
+    def _finish_session(self):
+        """Batch-mode end-of-session summary: console + paths.txt in the
+        session directory. Called from run()'s finally, AFTER cleanup(), so
+        a clip saved mid-stop is already counted in self.saved_paths."""
+        if self.batch_dir is None:
+            return
+        captured = len(self.saved_paths)
+        print(f"\nBatch session complete: {captured}/{self.batch_total} clips captured")
+        print(f"Session directory: {self.batch_dir}")
+        for p in self.saved_paths:
+            print(f"  {p}")
+        paths_file = os.path.join(self.batch_dir, "paths.txt")
+        with open(paths_file, "w") as f:
+            for p in self.saved_paths:
+                f.write(p + "\n")
+        print(f"Wrote {paths_file}")
         
     def process_frame(self):
         """Process a single frame from both cameras."""

@@ -22,9 +22,16 @@ def main():
                         help="append JSONL run metrics (heartbeats/events) to PATH")
     parser.add_argument("--metrics-frames", action="store_true",
                         help="also append per-frame motion records (requires --metrics)")
+    parser.add_argument("--batch", type=int, metavar="N",
+                        help="capture N swings into a per-session directory (forces a display)")
     args = parser.parse_args()
     if args.metrics_frames and args.metrics is None:
         parser.error("--metrics-frames requires --metrics")
+    if args.batch is not None:
+        if args.batch < 1:
+            parser.error("--batch must be >= 1")
+        if args.no_display:
+            parser.error("--batch requires a display (status is on-screen)")
 
     print("Starting Golf Swing Analyzer...")
     print(f"Front camera: {config.CAMERA1_ID}")
@@ -49,6 +56,7 @@ def main():
         resolution_camera2=config.RESOLUTION_CAMERA2,
         post_swing_seconds=config.POST_SWING_SECONDS,
         metrics_writer=metrics_writer,
+        batch_count=args.batch if args.batch is not None else 0,
     )
     
     try:
