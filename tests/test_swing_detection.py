@@ -1,4 +1,6 @@
 # tests/test_swing_detection.py
+import math
+
 import cv2
 from collections import deque
 
@@ -57,8 +59,14 @@ def _run(det, energies, centroids=None):
 def test_swing_burst_detected():
     det = SwingDetector(fps=30)
     energies = [0.1] * 150 + [2.5] * 30 + [0.1] * 90
-    # centroid stable during burst (pivots in place)
+    # Centroids sweep a full 220 px-radius arc during the burst: a real swing
+    # traces the club path, and the compactness floor rejects in-place
+    # pivots (see test_compact_motion_burst_rejected). Spread 220 px clears
+    # the 190 px fallback floor and stays under the 305 px fallback cap.
     centroids = [(300, 200)] * len(energies)
+    for i in range(150, 180):
+        a = (i - 150) * 2 * math.pi / 30
+        centroids[i] = (300 + 220 * math.cos(a), 200 + 220 * math.sin(a))
     events = _run(det, energies, centroids)
     assert len(events) == 1
     idx, ev = events[0]
@@ -87,9 +95,40 @@ def test_cooldown_allows_second_swing():
     def quiet(n):
         return [0.1] * n
     seq = quiet(150) + burst() + quiet(60) + quiet(120) + burst() + quiet(60)
+    # Each burst sweeps a 220 px-radius arc (clears the 190 px fallback
+    # floor); quiet frames rest at the arc center (300, 200).
     cent = [(300, 200)] * len(seq)
+    for start in (150, 360):
+        for i in range(start, start + 30):
+            a = (i - start) * 2 * math.pi / 30
+            cent[i] = (300 + 220 * math.cos(a), 200 + 220 * math.sin(a))
     events = _run(det, seq, cent)
     assert len(events) == 2  # cooldown must expire between bursts
+
+
+def test_compact_motion_burst_rejected():
+    """Garage regression: movement-then-pause bursts must not emit an event.
+
+    Walking a few steps in a small garage, shifting weight or reaching
+    produces short, compact bursts that clear the ratio, duration and
+    spread-cap gates exactly like a swing does (garage batch 2026-12-25:
+    clip 1 f81-90, ratio 2.25, spread 34 px, ~0.33 s, accepted as a swing).
+    A real swing sweeps an arc, so burst centroids must also travel at
+    least a minimum spread; compact in-place motion is rejected instead.
+    """
+    det = SwingDetector(fps=30)
+    # Clip-1-like movement burst: quiet ~0.5, then 10 frames of ~1.5-1.9
+    # (ratio ~2.3), then quiet. Centroid jitters on a small ring (radius
+    # 34 px) around (158, 453) -- far below any spread cap or floor.
+    energies = ([0.5] * 300
+                + [1.66, 0.08, 1.57, 1.89, 0.07,
+                   1.54, 1.48, 0.08, 1.39, 0.07]
+                + [0.5] * 60)
+    ring = [(158 + 34 * math.cos(k * 2 * math.pi / 10),
+             453 + 34 * math.sin(k * 2 * math.pi / 10)) for k in range(10)]
+    centroids = [(158, 453)] * 300 + ring + [(158, 453)] * 60
+    events = _run(det, energies, centroids)
+    assert len(events) == 0
 
 
 # --- Task 3: integration smoke test (GolfSwingAnalyzer wiring) -----------
@@ -109,12 +148,17 @@ def test_analyzer_emits_event_on_synthetic_burst():
     # edge closes a burst only when the smoothed energy drops back below
     # k2 * baseline, which never happens while the burst keeps feeding (the
     # plan's original sequence ended mid-burst and could not emit an event).
+    # Centroids: quiet frames rest at (300, 200); the 30 burst frames sweep a
+    # 220 px-radius arc -- spread 220 px clears the 190 px fallback floor
+    # (no frame shape is passed) and stays under the 305 px cap.
     for i in range(200):
-        ana._process_motion(0.05)
-    for i in range(30):
-        ana._process_motion(2.5)
-    for i in range(30):
-        ana._process_motion(0.05)
+        ana._process_motion(0.05, centroid=(300, 200))
+    for j in range(30):
+        a = j * 2 * math.pi / 30
+        ana._process_motion(2.5, centroid=(300 + 220 * math.cos(a),
+                                           200 + 220 * math.sin(a)))
+    for j in range(30):
+        ana._process_motion(0.05, centroid=(300, 200))
     assert len(ana.events) == 1
 
 
@@ -142,15 +186,20 @@ def _synthetic_frames(rng):
     Quiet frames carry per-pixel 0/1 noise so consecutive-frame energy is a
     small constant (~0.25 on the 160x90 thumbnail): the detector's baseline.
     The burst (frames 200-229) paints a 200x200 square whose brightness
-    blinks 64 <-> 224 every frame: mean |diff| stays ~28 (>> k1*baseline)
-    while the largest blob's centroid stays fixed at (300, 200), so the
-    compactness gate sees a pivot-in-place, not a translate.
+    blinks 64 <-> 224 every frame: mean |diff| stays >> k1*baseline. The
+    square's center also sweeps a 110 px-radius arc (centered (300, 240))
+    so the blob centroid traces a club-path-like arc: the resulting spread
+    (~135 px) sits inside the [104, 166] px band the compactness gates
+    derive from the 640x480 frame diagonal.
     """
     base = np.full((480, 640, 3), 100, np.int16)
     for i in range(330):
         frame = base + rng.integers(0, 2, (480, 640, 3), np.int16)
         if 200 <= i < 230:
-            frame[100:300, 200:400] = 224 if i % 2 else 64
+            a = (i - 200) * 2 * math.pi / 30
+            cx = int(round(300 + 110 * math.cos(a)))
+            cy = int(round(240 + 110 * math.sin(a)))
+            frame[cy - 100:cy + 100, cx - 100:cx + 100] = 224 if i % 2 else 64
         yield frame.astype(np.uint8)
 
 

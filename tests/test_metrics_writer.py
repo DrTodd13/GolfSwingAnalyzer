@@ -6,6 +6,7 @@ usable experiment log: records must be schema-stable, flushed per line
 (durable across disconnects), and wired to the right analyzer seam.
 """
 import json
+import math
 from collections import deque
 
 import numpy as np
@@ -121,12 +122,18 @@ def test_analyzer_event_hook(tmp_path):
     ana = _make_analyzer(tmp_path, writer=MetricsWriter(str(path)))
     w = ana.metrics_writer
     try:
-        for _ in range(200):
-            ana._process_motion(0.05)  # quiet baseline
-        for _ in range(30):
-            ana._process_motion(2.5)   # burst
-        for _ in range(30):
-            ana._process_motion(0.05)  # trailing edge closes the burst
+        # Quiet frames rest at (300, 200); the burst sweeps a 220 px-radius
+        # arc so its centroid spread clears the compactness floor (190 px
+        # fallback for shapeless feeds) -- an in-place pivot no longer counts
+        # as a swing (see test_compact_motion_burst_rejected).
+        for i in range(200):
+            ana._process_motion(0.05, centroid=(300, 200))  # quiet baseline
+        for j in range(30):
+            a = j * 2 * math.pi / 30
+            ana._process_motion(2.5, centroid=(300 + 220 * math.cos(a),
+                                               200 + 220 * math.sin(a)))  # burst
+        for i in range(30):
+            ana._process_motion(0.05, centroid=(300, 200))  # trailing edge
     finally:
         w.close()
     recs = [r for r in _read_jsonl(path) if r["type"] == "event"]

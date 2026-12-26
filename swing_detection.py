@@ -204,6 +204,22 @@ class SwingDetector:
     # frame shape, e.g. synthetic headless test streams.
     MAX_CENTROID_SPREAD_PX = 305.0
 
+    # Compactness floor: a swing sweeps an arc, so its burst centroids also
+    # travel. The cap alone does not reject motion -- in the 2026-12-25
+    # garage batch, compact movement bursts cleared every other gate: clip 1
+    # f81-90 (ratio 2.25, spread 34 px) was accepted as a swing, and clip 4's
+    # walk onto the mat stayed compact (spread ~20-40 px) even though its
+    # centroid ended near the ROI. Real swings in the same framing carried
+    # 189-283 px of spread (clip 2 f77-87: 189; clip 5: 202; calibration
+    # swing: 283). 0.13 of the diagonal separates them: the largest observed
+    # movement burst measured ~0.085 of the diagonal, the smallest observed
+    # swing ~0.188. The floor keeps every calibration verdict intact (the
+    # walk/approach bursts stay cap-rejected; the reference swing's 283 px
+    # clears it). Absolute fallback for shapeless feeds:
+    # 0.13 x hypot(720, 1280) ~= 190 px.
+    MIN_CENTROID_SPREAD_FRAC = 0.13
+    MIN_CENTROID_SPREAD_PX = 190.0
+
     # Defaults tuned on swing0_14s.mp4 (Task 4; full evidence table in the
     # design doc). Walks hold S/B below k1=2.0 and never start a burst; the
     # reference swing (f190-242, peak f230) clears every gate with these
@@ -315,7 +331,7 @@ class SwingDetector:
         baseline is the rolling baseline for the current frame (the same
         value update() computed), used for the peak-ratio confidence term.
         Returns a SwingEvent when the burst qualifies, else None (rejected by
-        cooldown or centroid drift). Called only
+        cooldown, too-few centroids, or the compactness band). Called only
         when _in_burst is True, so burst state is still intact.
         """
         # Cooldown: a new event's start must be at least cooldown_sec after
@@ -325,9 +341,11 @@ class SwingDetector:
                 self._burst_start - self._last_event_start < self._cooldown_frames:
             return None
 
-        # Compactness: a swing pivots, so burst centroids cluster; a walk
-        # translates across the frame. Require at least half the burst frames
-        # to carry a centroid, then reject if the spread exceeds the cap.
+        # Compactness band: a swing pivots and sweeps an arc, so its burst
+        # centroids travel a characteristic distance; in-place shuffling and
+        # reaching stay compact, and a walk translates across the frame.
+        # Require at least half the burst frames to carry a centroid, then
+        # reject if the spread leaves the band (floor or cap).
         pts = [c for c in self._burst_centroids if c is not None]
         if len(pts) * 2 < len(self._burst_centroids):
             return None
@@ -341,6 +359,13 @@ class SwingDetector:
         cap = (self.MAX_CENTROID_SPREAD_FRAC * math.hypot(*self._frame_shape)
                if self._frame_shape is not None else self.MAX_CENTROID_SPREAD_PX)
         if spread > cap:
+            return None
+        # Floor: reject compact non-swing motion (shifting in place, small
+        # steps, reaching) that clears the ratio/duration/cap gates -- see
+        # MIN_CENTROID_SPREAD_* above for the garage-batch evidence.
+        floor = (self.MIN_CENTROID_SPREAD_FRAC * math.hypot(*self._frame_shape)
+                 if self._frame_shape is not None else self.MIN_CENTROID_SPREAD_PX)
+        if spread < floor:
             return None
 
         # Confidence: 0.2 burst detected + peak-ratio term (capped 0.3; full

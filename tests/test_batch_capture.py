@@ -1,4 +1,5 @@
 # tests/test_batch_capture.py
+import math
 import os
 import sys
 from collections import deque
@@ -142,13 +143,23 @@ def _three_burst_frames(seed):
     0, and the quiet-gap credit that arms burst start can never accumulate
     (smoothed < k2*baseline is impossible at baseline 0, and quiet frames
     reset quiet_run instead) -> zero events, no clips.
+
+    Each burst also sweeps the square's center along a 110 px-radius arc
+    (centered (300, 240)), so the blob centroid traces a club-path-like arc:
+    the resulting spread (~135 px) sits inside the [104, 166] px band the
+    compactness gates derive from the 640x480 frame diagonal. A fixed blob
+    would now be rejected as in-place motion, not a swing.
     """
     rng = np.random.default_rng(seed)
     base = np.full((480, 640, 3), 100, np.int16)
     for i in range(660):
         frame = base + rng.integers(0, 2, (480, 640, 3), np.int16)
         if 200 <= i < 230 or 400 <= i < 430 or 600 <= i < 630:
-            frame[100:300, 200:400] = 64 if i % 2 == 0 else 224
+            start = 200 if i < 330 else (400 if i < 530 else 600)
+            a = (i - start) * 2 * math.pi / 30
+            cx = int(round(300 + 110 * math.cos(a)))
+            cy = int(round(240 + 110 * math.sin(a)))
+            frame[cy - 100:cy + 100, cx - 100:cx + 100] = 64 if i % 2 == 0 else 224
         yield frame.astype(np.uint8)
 
 
@@ -179,15 +190,20 @@ def test_idle_clock_resets_on_detection_event(monkeypatch, tmp_path):
     ana = _pipeline_analyzer(tmp_path)
     clock = _clock(monkeypatch)
     ana._last_detection_time = None
-    for _ in range(200):
-        ana._process_motion(0.1)
+    # Burst centroids sweep a 220 px-radius arc (clears the 190 px fallback
+    # floor for shapeless feeds); quiet frames rest at the arc center --
+    # an in-place pivot no longer counts as a swing.
+    for i in range(200):
+        ana._process_motion(0.1, centroid=(300, 200))
     assert ana._last_detection_time is None  # no event yet
     clock["t"] = 100.0
-    for _ in range(30):
-        ana._process_motion(2.5)
+    for j in range(30):
+        a = j * 2 * math.pi / 30
+        ana._process_motion(2.5, centroid=(300 + 220 * math.cos(a),
+                                           200 + 220 * math.sin(a)))
     clock["t"] = 200.0
-    for _ in range(30):
-        ana._process_motion(0.1)  # burst closes -> event fires
+    for i in range(30):
+        ana._process_motion(0.1, centroid=(300, 200))  # burst closes -> event
     assert len(ana.events) == 1
     assert ana._last_detection_time == 200.0
 
