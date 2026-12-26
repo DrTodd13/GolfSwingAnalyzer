@@ -62,7 +62,7 @@ def test_swing_burst_detected():
     # Centroids sweep a full 220 px-radius arc during the burst: a real swing
     # traces the club path, and the compactness floor rejects in-place
     # pivots (see test_compact_motion_burst_rejected). Spread 220 px clears
-    # the 190 px fallback floor and stays under the 305 px fallback cap.
+    # the 206 px fallback floor and stays under the 305 px fallback cap.
     centroids = [(300, 200)] * len(energies)
     for i in range(150, 180):
         a = (i - 150) * 2 * math.pi / 30
@@ -95,7 +95,7 @@ def test_cooldown_allows_second_swing():
     def quiet(n):
         return [0.1] * n
     seq = quiet(150) + burst() + quiet(60) + quiet(120) + burst() + quiet(60)
-    # Each burst sweeps a 220 px-radius arc (clears the 190 px fallback
+    # Each burst sweeps a 220 px-radius arc (clears the 206 px fallback
     # floor); quiet frames rest at the arc center (300, 200).
     cent = [(300, 200)] * len(seq)
     for start in (150, 360):
@@ -171,6 +171,59 @@ def test_single_frame_flicker_dip_does_not_end_burst():
     assert all(d < ev.end_frame for d in dip_frames)
 
 
+def test_merged_walk_burst_floor_rejected():
+    """Garage clip-1 regression (stage-2 replay, 2026-12-26): the
+    flicker-tolerant hold can merge a wander into one long burst. Clip 1's
+    walk (centroid path (174,455)->(152,419)->...->(63,317) — drift, never an
+    arc) held 29 frames at sm 0.91-1.18 around k2B and reached spread 134 px
+    on a (492, 878) frame (diag ~= 1006.5) = 0.133 of the diagonal. Under the
+    old 0.13 floor (130.8 px) that cleared by 3 px and was accepted as a
+    swing; the 0.14 floor (140.9 px) rejects it. A clip-5-like swing
+    (spread 175 px = 0.173 of the diagonal) must stay accepted."""
+    shape = (492, 878)
+
+    def _emit(det, radius, center=(300, 400)):
+        """400 quiet frames, a 10-frame circular sweep, then quiet to end.
+
+        Burst centroids sit on a full circle around `center`, so the burst
+        mean is the center and the gate's max-distance-from-mean spread
+        equals `radius` exactly — no incidental centroid geometry to tune
+        around. Quiet frames carry the center as their centroid (as the
+        other burst tests do): the few-centroids gate counts every entry
+        of _burst_centroids, including the trailing quiet frames that end
+        the burst, and would reject a short burst over Nones otherwise."""
+        events = []
+        n_pre, n_burst, n_post = 400, 10, 20
+        for i in range(n_pre):
+            ev = det.update(FrameMotion(energy=0.05, centroid=center,
+                                        shape=shape))
+            if ev:
+                events.append((i, ev))
+        for j in range(n_burst):
+            a = 2 * math.pi * j / n_burst
+            ev = det.update(FrameMotion(
+                energy=2.5,
+                centroid=(center[0] + radius * math.cos(a),
+                          center[1] + radius * math.sin(a)),
+                shape=shape))
+            if ev:
+                events.append((n_pre + j, ev))
+        for i in range(n_post):
+            ev = det.update(FrameMotion(energy=0.05, centroid=center,
+                                        shape=shape))
+            if ev:
+                events.append((n_pre + n_burst + i, ev))
+        return events
+
+    # Wander-like burst: spread 134 px sits between the old floor (130.8)
+    # and the new one (140.9) -> must be rejected.
+    det = SwingDetector(fps=30)
+    assert len(_emit(det, 134)) == 0
+    # Control: a real swing's spread (clip-5 chained: 174 px) must survive.
+    det = SwingDetector(fps=30)
+    assert len(_emit(det, 175)) == 1
+
+
 # --- Task 3: integration smoke test (GolfSwingAnalyzer wiring) -----------
 
 def test_analyzer_emits_event_on_synthetic_burst():
@@ -189,7 +242,7 @@ def test_analyzer_emits_event_on_synthetic_burst():
     # k2 * baseline, which never happens while the burst keeps feeding (the
     # plan's original sequence ended mid-burst and could not emit an event).
     # Centroids: quiet frames rest at (300, 200); the 30 burst frames sweep a
-    # 220 px-radius arc -- spread 220 px clears the 190 px fallback floor
+    # 220 px-radius arc -- spread 220 px clears the 206 px fallback floor
     # (no frame shape is passed) and stays under the 305 px cap.
     for i in range(200):
         ana._process_motion(0.05, centroid=(300, 200))

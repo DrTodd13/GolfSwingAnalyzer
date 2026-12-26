@@ -212,16 +212,18 @@ class SwingDetector:
     # garage batch, compact movement bursts cleared every other gate: clip 1
     # f81-90 (ratio 2.25, spread 34 px) was accepted as a swing, and clip 4's
     # walk onto the mat stayed compact (spread ~20-40 px) even though its
-    # centroid ended near the ROI. Real swings in the same framing carried
-    # 189-283 px of spread (clip 2 f77-87: 189; clip 5: 202; calibration
-    # swing: 283). 0.13 of the diagonal separates them: the largest observed
-    # movement burst measured ~0.085 of the diagonal, the smallest observed
-    # swing ~0.188. The floor keeps every calibration verdict intact (the
-    # walk/approach bursts stay cap-rejected; the reference swing's 283 px
-    # clears it). Absolute fallback for shapeless feeds:
-    # 0.13 x hypot(720, 1280) ~= 190 px.
-    MIN_CENTROID_SPREAD_FRAC = 0.13
-    MIN_CENTROID_SPREAD_PX = 190.0
+    # centroid ended near the ROI. Real swings carry far larger spread, but
+    # the margin over walking is thin: the 2026-12-26 replay measured the
+    # largest non-swing burst at ~0.133 of the diagonal (clip 1: the
+    # flicker-tolerant trailing edge merged a 29-frame walk wander into one
+    # burst, spread 134 px on a (492, 878) frame) and the smallest swing at
+    # ~0.173 (clip 5, chained history phase, 174 px). At 0.13 the walk
+    # cleared the floor by only 3 px and was accepted as a false positive;
+    # 0.14 rejects it, and every verified swing still clears by >= 33 px
+    # (clip 2: 182-187, clip 5: 174-199, calibration: 286). Absolute
+    # fallback for shapeless feeds: 0.14 x hypot(720, 1280) ~= 206 px.
+    MIN_CENTROID_SPREAD_FRAC = 0.14
+    MIN_CENTROID_SPREAD_PX = 206.0
 
     # Defaults tuned on swing0_14s.mp4 (Task 4; full evidence table in the
     # design doc). Walks hold S/B below k1=2.0 and never start a burst; the
