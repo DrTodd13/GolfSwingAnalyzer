@@ -131,6 +131,46 @@ def test_compact_motion_burst_rejected():
     assert len(events) == 0
 
 
+def test_single_frame_flicker_dip_does_not_end_burst():
+    """Garage regression: a 50 Hz flicker dip must not fragment a swing burst.
+
+    Mains-powered lighting aliases to a ~10 Hz dip at 30 fps capture: every
+    third frame's energy collapses to ~0.05, and the 9-frame smoothed value
+    can drop just below k2*baseline on a dip frame mid-swing. In the
+    2026-12-25 garage batch (clip 5), that single frame (f82: smoothed 0.92
+    < k2*B 0.95) ended the burst on the trailing edge; the quiet-gap re-arm
+    gate then blocked the remaining swing body (f83-102, smoothed 1.12-2.01,
+    never above k1*B long enough to re-quiet) and the real swing was missed.
+    Swing motion is continuous, so a burst may only end on a genuine pause:
+    quiet_min_frames consecutive sub-k2 frames -- the same gap the re-arm
+    gate already requires.
+    """
+    det = SwingDetector(fps=30)
+    # Quiet baseline B=0.64 (k1*B=1.28, k2*B=1.216), then a flickering swing:
+    # [1.7, 1.7, 1.7, 0.03] period 4 gives smoothed ~1.33 between dips and
+    # ~1.14 on a dip (the dip dips just under k2*B; period 4 does not divide
+    # the 9-frame smooth window, unlike period 3 which would pin smoothed
+    # constant). Then quiet. Centroids sweep a 220 px-radius arc so the
+    # burst spread clears the floor/cap band for the whole sweep.
+    energies = ([0.64] * 400
+                + [1.7, 1.7, 1.7, 0.03] * 10
+                + [0.64] * 60)
+    motion = list(range(400, 400 + 40))
+    dip_frames = [i for i in motion if energies[i] < 0.1]
+    cent = [(300, 200)] * len(energies)
+    for i in motion:
+        a = (i - 400) * 2 * math.pi / 40
+        cent[i] = (300 + 220 * math.cos(a), 200 + 220 * math.sin(a))
+    events = _run(det, energies, cent)
+    assert len(events) == 1
+    _, ev = events[0]
+    assert ev.start_frame <= ev.peak_frame <= ev.end_frame
+    # The burst must survive every single-frame flicker dip and end only
+    # after the motion stops; pre-fix it terminated on the first dip.
+    assert ev.end_frame > motion[-1]
+    assert all(d < ev.end_frame for d in dip_frames)
+
+
 # --- Task 3: integration smoke test (GolfSwingAnalyzer wiring) -----------
 
 def test_analyzer_emits_event_on_synthetic_burst():

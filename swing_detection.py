@@ -149,8 +149,9 @@ class SwingEvent:
         First frame whose smoothed energy crossed the start threshold
         (smoothed > k1 * baseline) after a qualifying quiet gap.
     end_frame
-        First frame whose smoothed energy dropped back below the end
-        threshold (smoothed < k2 * baseline) — the burst's trailing edge.
+        Frame at which the burst was accepted as finished: after
+        quiet_min_sec of consecutive sub-k2*baseline energy (single-frame
+        sensor-flicker dips mid-swing are tolerated; see update()).
     peak_frame
         Frame of maximum smoothed energy within the burst.
     confidence
@@ -179,7 +180,9 @@ class SwingDetector:
       cap scaled to the frame diagonal (a swing pivots in place; a walk
       translates across the frame);
     - quiet gap: a burst may only start after quiet_min_sec of sub-k2
-      baseline energy, rejecting bursts glued to prior activity.
+      baseline energy, rejecting bursts glued to prior activity; the same
+      gap (not a single sub-k2 frame) ends a burst, so sensor flicker
+      dips cannot fragment a swing.
 
     Ball evidence (ball_present) adds +0.2 to confidence but is never
     required for detection — its absence must not block a clean swing.
@@ -259,18 +262,21 @@ class SwingDetector:
         self._burst_centroids: list[tuple[int, int] | None] = []
 
         # Consecutive frames with smoothed below the end threshold k2*B.
-        # Held (neither incremented nor reset) while smoothed sits in the
-        # hysteresis zone between k2*B and k1*B, so a gradually rising swing
-        # keeps its quiet-gap credit instead of losing it at the threshold.
+        # Used for both the between-burst re-arm gate (can_start) and the
+        # in-burst trailing-edge gate (flicker tolerance). Held (neither
+        # incremented nor reset) while smoothed sits in the hysteresis zone
+        # between k2*B and k1*B, so a gradually rising swing keeps its
+        # quiet-gap credit instead of losing it at the threshold.
         self._quiet_run = 0
 
     def update(self, fm: FrameMotion, ball_present: bool = False) -> SwingEvent | None:
         """Consume one frame's motion; return a SwingEvent on burst end.
 
         Exactly one event can be returned per call, and only on the frame
-        the burst ends (smoothed drops back below k2 * baseline). Returns
-        None otherwise, including when a burst is rejected by the compactness
-        or cooldown gates.
+        the burst is accepted as finished: after quiet_min_sec of
+        consecutive sub-k2*baseline frames (a genuine pause, not a
+        single-frame flicker dip). Returns None otherwise, including when
+        a burst is rejected by the compactness or cooldown gates.
         """
         # Track the latest frame shape so the compactness cap can scale to
         # the capture resolution (see _finish_burst).
@@ -300,9 +306,22 @@ class SwingDetector:
                 self._in_burst = False
                 self._quiet_run = 0
             elif smoothed < k2_b:
-                # Trailing edge reached: run acceptance gates before emitting.
-                event = self._finish_burst(baseline, ball_present)
-                self._in_burst = False
+                # Trailing-edge candidate. Mains-powered lighting flickers at
+                # ~10 Hz at 30 fps capture, and a single flicker frame can
+                # pull the 9-frame smoothed value just below k2*B mid-swing
+                # (garage batch clip 5, f82: 0.92 < 0.95). Ending on that
+                # first frame fragments the swing, and the quiet-gap re-arm
+                # gate then blocks the rest of the motion. Require the same
+                # quiet gap the re-arm gate uses -- quiet_min_frames
+                # consecutive sub-k2 frames -- before accepting the finish.
+                self._quiet_run += 1
+                if self._quiet_run >= self._quiet_min_frames:
+                    event = self._finish_burst(baseline, ball_present)
+                    self._in_burst = False
+            elif smoothed >= k1_b:
+                self._quiet_run = 0
+            # else: hysteresis zone (k2*B <= smoothed <= k1*B) -- hold, so a
+            # flicker dip does not burn the quiet-gap credit either.
         else:
             # --- between bursts ------------------------------------------
             can_start = smoothed > k1_b and self._quiet_run >= self._quiet_min_frames
