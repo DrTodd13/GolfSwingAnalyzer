@@ -36,6 +36,16 @@ def main():
             parser.error("--batch requires a display (status is on-screen)")
     if args.capture and args.no_display:
         parser.error("--capture requires a display (status is on-screen)")
+    # --batch (automatic N-swing recording) and --metrics (a user-supplied
+    # metrics path) are both silently discarded in capture mode: dispatch runs
+    # run_capture (which ignores batch) and run_capture overwrites the injected
+    # metrics_writer with its own features.jsonl. Reject the combinations so a
+    # user's intent is never dropped without a word -- mirroring the existing
+    # --batch/--no-display and --capture/--no-display rejections.
+    if args.capture and args.batch is not None:
+        parser.error("--capture cannot be combined with --batch (capture mode labels swings manually)")
+    if args.capture and args.metrics is not None:
+        parser.error("--capture cannot be combined with --metrics (capture writes its own features.jsonl)")
 
     print("Starting Golf Swing Analyzer...")
     print(f"Front camera: {config.CAMERA1_ID}")

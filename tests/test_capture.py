@@ -203,3 +203,23 @@ def test_capture_rejects_no_display(monkeypatch):
     with pytest.raises(SystemExit) as exc:
         run_analyzer.main()
     assert exc.value.code == 2
+
+
+def test_capture_rejects_batch(monkeypatch):
+    # --batch's automatic N-swing recording is a different mode from manual
+    # labeling; the combination must be rejected, not silently drop the batch
+    # intent (dispatch would run capture and ignore --batch).
+    monkeypatch.setattr(sys, "argv", ["run_analyzer.py", "--capture", "--batch", "20"])
+    with pytest.raises(SystemExit) as exc:
+        run_analyzer.main()
+    assert exc.value.code == 2
+
+
+def test_capture_rejects_metrics(monkeypatch):
+    # run_capture overwrites the injected metrics_writer with its own
+    # features.jsonl in the capture dir, so a user-supplied --metrics path would
+    # be silently discarded; reject the combination instead.
+    monkeypatch.setattr(sys, "argv", ["run_analyzer.py", "--capture", "--metrics", "f.jsonl"])
+    with pytest.raises(SystemExit) as exc:
+        run_analyzer.main()
+    assert exc.value.code == 2
