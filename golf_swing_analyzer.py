@@ -8,6 +8,7 @@ import numpy as np
 from collections import deque
 from datetime import datetime
 import os
+import json
 import time
 import threading
 from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector
@@ -249,6 +250,18 @@ class GolfSwingAnalyzer:
         self.frame_count = 0
         self.last_epoch_frame_count = 0
         self.epoch_time = None
+        # Manual capture-mode state. Separate from the swing-recording state
+        # (is_recording / post_roll_remaining) so batch recording and cleanup()
+        # are untouched. The two modes are mutually exclusive, so
+        # recording_frames1/2 are reused here as this mode's frame accumulator.
+        self.capture_dir = None
+        self.capture_good = 0
+        self.capture_bad = 0
+        self.is_capturing = False
+        self.capture_label = None
+        self.capture_post_remaining = 0
+        self._capture_start_frame = None
+        self._capture_end_frame = None
 
         if tk is not None:
             root = tk.Tk()
@@ -645,6 +658,132 @@ class GolfSwingAnalyzer:
         key (including -1, which waitKey() returns when no key was pressed).
         """
         return {ord('s'): 'good', ord('n'): 'bad', ord('q'): 'quit'}.get(key)
+
+    def _make_capture_dir(self):
+        """Create and return output/capture_YYYYMMDD_HHMMSS/ for this session.
+
+        Mirrors _make_batch_dir: uniquified on collision so two capture sessions
+        started within the same second don't share a directory.
+        """
+        base = os.path.join(self.output_dir,
+                            f"capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+        path, suffix = base, 2
+        while os.path.exists(path):
+            path = f"{base}_{suffix}"
+            suffix += 1
+        os.makedirs(path)
+        return path
+
+    def _capture_begin(self, label: str):
+        """Start a capture: snapshot the pre-roll and arm the post-roll.
+
+        Mirrors _begin_swing_recording. buffer1/2 hold independent copies (see
+        process_frame), so their last CAPTURE_PRE_ROLL_SECONDS frames are the
+        pre-roll and _save_capture_clip can draw on them without touching the
+        live buffers. The post-roll is appended frame by frame in
+        _capture_advance. A re-entrant call is ignored so a double-tap during
+        the post-roll can't start a second clip or overwrite the in-flight one.
+        """
+        if self.is_capturing:
+            return
+        pre = int(CAPTURE_PRE_ROLL_SECONDS * self.fps)
+        self.recording_frames1 = list(self.buffer1)[-pre:]
+        self.recording_frames2 = list(self.buffer2)[-pre:]
+        self.is_capturing = True
+        self.capture_label = label
+        self.capture_post_remaining = int(CAPTURE_POST_ROLL_SECONDS * self.fps)
+        # Global index of the clip's first frame, so labels.jsonl joins the
+        # features.jsonl sidecar (Task 3) by frame range. max(0, ·) clamps a
+        # buffer that hasn't filled the pre-roll window yet (early in a session).
+        self._capture_start_frame = max(0, self.frame_count - pre)
+        # Record the press time now: the post-roll ends ~CAPTURE_POST_ROLL_SECONDS
+        # later, so reading time.time() at save would report the wrong instant.
+        self._capture_press_time = time.time()
+
+    def _capture_advance(self):
+        """Append one post-roll frame; write the clip when the tail ends.
+
+        Mirrors _advance_swing_recording. current_frame1/2 are copied because
+        the display path draws the ROI rectangle onto them in place; sharing them
+        would corrupt the saved clip as the loop keeps running.
+        """
+        self.recording_frames1.append(self.current_frame1.copy())
+        self.recording_frames2.append(self.current_frame2.copy())
+        self.capture_post_remaining -= 1
+        if self.capture_post_remaining <= 0:
+            self._save_capture_clip()
+            self.is_capturing = False
+
+    def _save_capture_clip(self):
+        """Write the captured clip and append its label to labels.jsonl.
+
+        Mirrors save_swing_video's VideoWriter block, but names clips
+        good_NN.mp4/bad_NN.mp4 from per-label counters and appends one JSON line
+        to labels.jsonl so the clip joins the feature sidecar by frame range.
+        recording_frames1/2 are intentionally NOT reset: save_swing_video doesn't
+        reset either -- the accumulator is overwritten by _capture_begin on the
+        next capture, and is_capturing=False gates _capture_advance so stale
+        frames can't leak into a later clip.
+        """
+        if not self.recording_frames1 or not self.recording_frames2:
+            print("No frames to save")
+            return
+        # Per-label counters: good and bad number independently.
+        if self.capture_label == "good":
+            n = self.capture_good + 1
+        else:
+            n = self.capture_bad + 1
+        filename = f"{self.capture_label}_{n:02d}.mp4"
+        output_path = os.path.join(self.capture_dir, filename)
+        print(f"Saving capture clip to: {output_path}")
+
+        # VideoWriter needs the combined output dimensions up front; the sample
+        # frame (first pre-roll frame) gives them, exactly as save_swing_video.
+        sample_frame = self.combine_frames_side_by_side(
+            self.recording_frames1[0], self.recording_frames2[0])
+        height, width = sample_frame.shape[:2]
+
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        out = cv2.VideoWriter(output_path, fourcc, self.fps, (width, height))
+
+        for frame1, frame2 in zip(self.recording_frames1, self.recording_frames2):
+            out.write(self.combine_frames_side_by_side(frame1, frame2))
+
+        out.release()
+
+        frames = len(self.recording_frames1)
+        # _capture_begin sets _capture_start_frame before any clip is saved, so
+        # in production this is never None; the fallback keeps the unit test
+        # (which calls _save_capture_clip directly) from crashing. A stream that
+        # ends mid post-roll still reports its true length here.
+        start_frame = (self._capture_start_frame
+                       if self._capture_start_frame is not None else 0)
+        end_frame = start_frame + frames - 1
+        self._capture_end_frame = end_frame
+        record = {
+            "file": filename,
+            "label": self.capture_label,
+            # Press time from _capture_begin; the fallback covers the unit test
+            # that calls _save_capture_clip directly without going through it.
+            "t_press": getattr(self, "_capture_press_time", time.time()),
+            "pre_roll_s": CAPTURE_PRE_ROLL_SECONDS,
+            "post_roll_s": CAPTURE_POST_ROLL_SECONDS,
+            "frames": frames,
+            "fps": self.fps,
+            "start_frame": start_frame,
+            "end_frame": end_frame,
+        }
+        with open(os.path.join(self.capture_dir, "labels.jsonl"), "a") as f:
+            f.write(json.dumps(record) + "\n")
+
+        # Counters commit after the write succeeds, not before: a failed or
+        # truncated write must not claim a captured clip.
+        if self.capture_label == "good":
+            self.capture_good = n
+        else:
+            self.capture_bad = n
+
+        print(f"Saved capture clip: {output_path} ({frames} frames)")
 
     def run(self, display=True, duration=None):
         """
