@@ -29,6 +29,13 @@ IDLE_TIMEOUT_SECONDS = 15 * 60
 # most once (after the first park the Event stays set).
 _SLOW_FIRST_FRAME_TIMEOUT = 2.0
 
+# Manual capture mode: how much footage to keep around the labeled keypress.
+# The ring buffer holds BUFFER_SECONDS (3 s) of history, so a 2 s pre-roll
+# fits without a config change; the post-roll is longer to capture the
+# follow-through and settle after the swing.
+CAPTURE_PRE_ROLL_SECONDS = 2
+CAPTURE_POST_ROLL_SECONDS = 3
+
 
 def _measure_sustained_fps(capture: cv2.VideoCapture, duration_s: float = 1.0) -> float:
     """Measure the camera's actual frame delivery rate.
@@ -628,6 +635,16 @@ class GolfSwingAnalyzer:
                     (0, 255, 255), 2)
         cv2.imshow("Golf Swing Analyzer", frame)
         cv2.waitKey(2000)
+
+    def _capture_key_action(self, key: int) -> str | None:
+        """Map a waitKey() scan code to a capture action.
+
+        Pure lookup — no buffer, cv2, or instance-state access — so it is
+        trivially unit-testable in isolation. Returns 'good'/'bad' for label
+        presses, 'quit' to end the capture session, and None for any other
+        key (including -1, which waitKey() returns when no key was pressed).
+        """
+        return {ord('s'): 'good', ord('n'): 'bad', ord('q'): 'quit'}.get(key)
 
     def run(self, display=True, duration=None):
         """
