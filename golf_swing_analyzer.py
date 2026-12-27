@@ -12,6 +12,7 @@ import json
 import time
 import threading
 from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector
+from metrics_writer import MetricsWriter
 try:
     import tkinter as tk
 except ImportError:
@@ -519,8 +520,14 @@ class GolfSwingAnalyzer:
                 f.write(p + "\n")
         print(f"Wrote {paths_file}")
         
-    def process_frame(self):
-        """Process a single frame from both cameras."""
+    def process_frame(self, detect=True):
+        """Process a single frame from both cameras.
+
+        detect=False ingests the frame (read/buffer/metrics) but skips the
+        swing-detection seam -- used by run_capture, where labeling is a
+        manual keypress, not an automatic event. Motion analysis and the
+        per-frame metrics write run unconditionally either way.
+        """
         # Read frames. The threaded slow camera is served from the background
         # thread's slot (_read_frame); the fast camera (or both, when no
         # thread runs) is read blocking, which paces the loop.
@@ -552,12 +559,13 @@ class GolfSwingAnalyzer:
             # own previous centroid (see metrics_writer.py).
             self.metrics_writer.write_frame(self.frame_count, fm.energy,
                                              fm.centroid)
-        event = self._process_motion(fm.energy, fm.centroid, shape=fm.shape)
-
-        if event is not None:
-            self._begin_swing_recording(event)
-        elif self.is_recording:
-            self._advance_swing_recording()
+        if detect:
+            event = self._process_motion(fm.energy, fm.centroid,
+                                         shape=fm.shape)
+            if event is not None:
+                self._begin_swing_recording(event)
+            elif self.is_recording:
+                self._advance_swing_recording()
 
         return True
 
@@ -784,6 +792,93 @@ class GolfSwingAnalyzer:
             self.capture_bad = n
 
         print(f"Saved capture clip: {output_path} ({frames} frames)")
+
+    def run_capture(self, duration=None):
+        """Manual capture session: label each clip with a keypress.
+
+        Unlike run(), this loop does NOT run the swing detector. Every frame
+        is ingested via process_frame(detect=False) (read/buffer/metrics only)
+        and clips start and stop on an explicit 's'/'n'/'q' press mapped by
+        _capture_key_action. Display is forced on -- the status overlay and key
+        hints ARE the UX, and run_analyzer.py already rejects --capture with
+        --no-display.
+
+        A clip spans CAPTURE_PRE_ROLL_SECONDS before the press (snapshotted from
+        the ring buffer by _capture_begin) and CAPTURE_POST_ROLL_SECONDS after
+        it (appended by _capture_advance). The iteration that begins a capture
+        does NOT advance, so the buffer snapshot -- which already includes the
+        current frame -- is not duplicated into the post-roll.
+
+        Args:
+            duration: Optional wall-clock cap in seconds. When reached the loop
+                stops on its own; a clip still in its post-roll is saved from
+                the finally block rather than dropped.
+        """
+        self.epoch_time = time.time()
+        deadline = None if duration is None else self.epoch_time + duration
+        # Capture mode forces a display: run_analyzer.py already rejects
+        # --capture with --no-display, so this is belt-and-suspenders for
+        # direct API callers (mirrors the batch branch in run()).
+        self.capture_dir = self._make_capture_dir()
+        print(f"Capture mode: labeling swings -> {self.capture_dir}")
+        # Per-frame motion sidecar; frames=True so features.jsonl joins each
+        # clip's frame range via labels.jsonl start_frame/end_frame.
+        self.metrics_writer = MetricsWriter(
+            os.path.join(self.capture_dir, "features.jsonl"), frames=True)
+
+        try:
+            self.initialize_cameras()
+            print("Capture started. Press 's'=good, 'n'=non-swing, 'q'=quit.")
+            print(f"Monitoring cameras {self.camera1_id} and {self.camera2_id}...")
+
+            while True:
+                # Ingest the frame WITHOUT running detection (detect=False);
+                # a failed read ends the session (finite streams self-terminate).
+                if not self.process_frame(detect=False):
+                    break
+
+                self.frame_count += 1
+                current_time = time.time()
+                if deadline is not None and current_time >= deadline:
+                    print(f"Duration limit ({duration:g}s) reached; stopping.")
+                    break
+
+                if (self.current_frame1 is not None
+                        and self.current_frame2 is not None):
+                    display_frame = self.combine_frames_side_by_side(
+                        self.current_frame1, self.current_frame2)
+                    status = (f"GOOD {self.capture_good}   BAD {self.capture_bad}"
+                              f"   s=swing n=non-swing q=quit")
+                    color = (0, 0, 255) if self.is_capturing else (0, 255, 0)
+                    cv2.putText(display_frame, status, (10, 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                    cv2.imshow("Golf Swing Analyzer", display_frame)
+
+                key = cv2.waitKey(1) & 0xFF
+                action = self._capture_key_action(key)
+                if action == "quit":
+                    print("Quitting capture session...")
+                    break
+                if action in ("good", "bad"):
+                    # _capture_begin snapshots the pre-roll INCLUDING this
+                    # frame, so this iteration must NOT advance -- the post-roll
+                    # starts on the next frame.
+                    self._capture_begin(action)
+                elif self.is_capturing:
+                    self._capture_advance()
+
+        finally:
+            # A stream that ends (or 'q'/duration) mid post-roll still gets its
+            # partial clip saved rather than dropped. cleanup() only saves
+            # partial SWINGS (is_recording); capture clips live behind
+            # is_capturing, so that save happens here.
+            if self.is_capturing:
+                self._save_capture_clip()
+            self.metrics_writer.close()
+            self.cleanup()
+            print(f"Capture session summary: {self.capture_good} good, "
+                  f"{self.capture_bad} bad -> {self.capture_dir}")
+            print(f"Labels: {os.path.join(self.capture_dir, 'labels.jsonl')}")
 
     def run(self, display=True, duration=None):
         """

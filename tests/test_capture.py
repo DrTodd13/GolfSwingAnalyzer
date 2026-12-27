@@ -1,10 +1,17 @@
+import itertools
 import json
 import os
+import sys
 from collections import deque
 
+import cv2
 import numpy as np
+import pytest
 
 import golf_swing_analyzer as gsa
+import run_analyzer
+from swing_detection import MotionAnalyzer, SwingDetector
+from test_swing_detection import _FakeCam, _synthetic_frames
 
 
 # --- Task 1: key-action mapping ---
@@ -47,6 +54,20 @@ def _capture_analyzer(tmp_path, **attrs):
     ana.capture_post_remaining = 0
     ana._capture_start_frame = None
     ana._capture_end_frame = None
+    # Pipeline pieces process_frame() touches even with detect=False: motion
+    # runs every frame (energy + centroid feed the metrics sidecar), and
+    # cleanup() reads is_recording. detector/events/metrics are unused on the
+    # detect=False path but make this a complete instance -- it mirrors
+    # _pipeline_analyzer in test_batch_capture.py.
+    ana.motion = MotionAnalyzer()
+    ana.detector = SwingDetector(fps=30)
+    ana.events = []
+    ana.metrics_writer = None
+    ana.last_epoch_frame_count = 0
+    ana.camera1_id = 0
+    ana.camera2_id = 1
+    ana.is_recording = False
+    ana.post_motion_frames = 60
     for k, v in attrs.items():
         setattr(ana, k, v)
     return ana
@@ -106,3 +127,79 @@ def test_save_capture_clip_counts_and_labels(tmp_path):
     assert [r["label"] for r in lines] == ["good", "bad", "good"]
     assert [r["file"] for r in lines] == ["good_01.mp4", "bad_01.mp4", "good_02.mp4"]
     assert all(r["frames"] == 150 for r in lines)
+
+
+# --- Task 3: run_capture loop + --capture CLI ---
+
+def _scripted_waitkey(trigger_at, key=ord('s')):
+    """cv2.waitKey stand-in: return `key` on iteration `trigger_at`, else 0.
+
+    The counter advances once per waitKey() call -- once per loop iteration --
+    so the trigger fires on a deterministic iteration regardless of wall clock.
+    """
+    state = {"i": 0}
+
+    def _waitkey(*args, **kwargs):
+        i = state["i"]
+        state["i"] = i + 1
+        return key if i == trigger_at else 0
+
+    return _waitkey
+
+
+def test_run_capture_saves_labeled_clips(tmp_path, monkeypatch):
+    # The REAL run_capture loop, fake caps, patched GUI: a single 's' at
+    # iteration 80 must save a 150-frame clip (2 s pre-roll + 3 s post-roll at
+    # 30 fps), label it in labels.jsonl, and stream a per-frame features.jsonl
+    # sidecar.
+    ana = _capture_analyzer(tmp_path)
+    monkeypatch.setattr(ana, "initialize_cameras", lambda: None)
+    monkeypatch.setattr(cv2, "imshow", lambda *a, **k: None)
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
+    monkeypatch.setattr(cv2, "waitKey", _scripted_waitkey(trigger_at=80))
+    ana.cap1 = _FakeCam(_synthetic_frames(np.random.default_rng(7)))
+    ana.cap2 = _FakeCam(_synthetic_frames(np.random.default_rng(8)))
+
+    ana.run_capture()
+
+    clips = sorted(p for p in os.listdir(ana.capture_dir) if p.endswith(".mp4"))
+    assert clips == ["good_01.mp4"]
+    labels = [json.loads(line)
+              for line in open(os.path.join(ana.capture_dir, "labels.jsonl"))]
+    assert len(labels) == 1
+    rec = labels[0]
+    assert rec["label"] == "good"
+    assert rec["frames"] == 150  # 60 pre-roll + 90 post-roll at 30 fps
+    feats = [json.loads(line)
+             for line in open(os.path.join(ana.capture_dir, "features.jsonl"))]
+    assert feats[:5] and all("energy" in f for f in feats[:5])
+
+
+def test_run_capture_saves_partial_clip_on_stream_end(tmp_path, monkeypatch):
+    # A finite stream ending mid post-roll (19 advances done, 71 remaining) must
+    # still save its partial clip from the finally block instead of dropping it.
+    ana = _capture_analyzer(tmp_path)
+    monkeypatch.setattr(ana, "initialize_cameras", lambda: None)
+    monkeypatch.setattr(cv2, "imshow", lambda *a, **k: None)
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
+    monkeypatch.setattr(cv2, "waitKey", _scripted_waitkey(trigger_at=80))
+    ana.cap1 = _FakeCam(itertools.islice(
+        _synthetic_frames(np.random.default_rng(9)), 100))
+    ana.cap2 = _FakeCam(itertools.islice(
+        _synthetic_frames(np.random.default_rng(9)), 100))
+
+    ana.run_capture()
+
+    clips = sorted(p for p in os.listdir(ana.capture_dir) if p.endswith(".mp4"))
+    assert len(clips) == 1  # partial clip saved in finally
+
+
+def test_capture_rejects_no_display(monkeypatch):
+    # --capture forces a live status overlay, so it must refuse --no-display.
+    # NOTE: before the flag existed this also exits 2 (argparse rejects an
+    # unknown argument), so it is a regression guard rather than a RED test;
+    # the two run_capture tests above are the ones that fail first.
+    monkeypatch.setattr(sys, "argv", ["run_analyzer.py", "--capture", "--no-display"])
+    with pytest.raises(SystemExit) as exc:
+        run_analyzer.main()
+    assert exc.value.code == 2

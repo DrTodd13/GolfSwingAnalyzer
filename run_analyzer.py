@@ -24,6 +24,8 @@ def main():
                         help="also append per-frame motion records (requires --metrics)")
     parser.add_argument("--batch", type=int, metavar="N",
                         help="capture N swings into a per-session directory (forces a display)")
+    parser.add_argument("--capture", action="store_true",
+                        help="manually label swings with keypresses (forces a display)")
     args = parser.parse_args()
     if args.metrics_frames and args.metrics is None:
         parser.error("--metrics-frames requires --metrics")
@@ -32,6 +34,8 @@ def main():
             parser.error("--batch must be >= 1")
         if args.no_display:
             parser.error("--batch requires a display (status is on-screen)")
+    if args.capture and args.no_display:
+        parser.error("--capture requires a display (status is on-screen)")
 
     print("Starting Golf Swing Analyzer...")
     print(f"Front camera: {config.CAMERA1_ID}")
@@ -60,8 +64,11 @@ def main():
     )
     
     try:
-        analyzer.run(display=config.DISPLAY_LIVE_FEED and not args.no_display,
-                     duration=args.duration)
+        if args.capture:
+            analyzer.run_capture(duration=args.duration)
+        else:
+            analyzer.run(display=config.DISPLAY_LIVE_FEED and not args.no_display,
+                         duration=args.duration)
     except KeyboardInterrupt:
         print("\nStopped by user")
     except Exception as e:
