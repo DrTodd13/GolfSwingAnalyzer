@@ -65,6 +65,10 @@ def _analyzer(tmp_path, lm_client=None):
     ana.lm_client = lm_client
     ana._pending_lm_metrics = None
     ana._pending_lm_source = "video"
+    # combine_frames_side_by_side (called by save_swing_video) reads these;
+    # Task 4's tests never saved a clip, so they were unset until Task 5.
+    ana.roi_box = (0, 0, 640, 480)   # pixel ROI rect
+    ana.screen_width = 1280          # combined-width target
     for _ in range(5):
         ana.buffer1.append(np.full((480, 640, 3), 100, np.uint8))
         ana.buffer2.append(np.full((480, 640, 3), 100, np.uint8))
@@ -121,3 +125,25 @@ def test_lm_mode_records_nothing_without_shots(tmp_path):
     ana = _analyzer(tmp_path, lm_client=lm)
     assert ana._drain_lm_shots() is False
     assert ana.is_recording is False
+
+def test_draw_lm_overlay_changes_frame(tmp_path):
+    ana = _analyzer(tmp_path)
+    frame = np.zeros((480, 1280, 3), np.uint8)   # combined width
+    metrics = {"ball_speed": 142.3, "carry": 250, "launch_angle": 12.5}
+    out = ana._draw_lm_overlay(frame.copy(), metrics)
+    assert out.shape == frame.shape and out.dtype == frame.dtype
+    assert not np.array_equal(out, frame)        # text was drawn
+
+
+def test_save_video_clears_pending_metrics(tmp_path):
+    ana = _analyzer(tmp_path)
+    ana._pending_lm_metrics = {"ball_speed": 142.0}
+    ana.recording_frames1 = [np.full((480, 640, 3), 100, np.uint8)]
+    ana.recording_frames2 = [np.full((480, 640, 3), 100, np.uint8)]
+    ana.save_swing_video()
+    assert ana._pending_lm_metrics is None       # consumed
+    # list(...) not the bare generator: a generator is always truthy, so the
+    # bare form would pass even if no clip were written.
+    # tmp_path is the Path _analyzer stringifies into ana.output_dir; save
+    # writes the clip there. (ana.output_dir is a str, so it has no .glob.)
+    assert list(tmp_path.glob("swing_*.mp4"))  # clip written

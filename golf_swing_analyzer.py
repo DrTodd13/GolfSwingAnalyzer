@@ -159,6 +159,12 @@ class GolfSwingAnalyzer:
     # default so __new__-built test instances don't AttributeError when
     # process_frame/run check it before __init__ ran.
     lm_client = None
+    # Per-shot LM payload for the clip overlay. _drain_lm_shots sets these on
+    # each accepted shot; save_swing_video consumes (clears) _pending_lm_metrics.
+    # Class-level defaults so __new__-built test instances that reach
+    # save_swing_video don't AttributeError before __init__ ran.
+    _pending_lm_metrics = None
+    _pending_lm_source = "video"
     # Batch-capture defaults (Task 2). Class-level so __new__-built test
     # instances get them without __init__ running, matching the convention
     # above. Invariant: batch_dir is not None => saved_paths is a list
@@ -464,7 +470,16 @@ class GolfSwingAnalyzer:
         file is fully written, so an event whose clip never saved (early
         stop) is never counted. Non-batch: timestamped names in output_dir
         (unchanged legacy behavior).
+
+        When this clip was triggered by the launch monitor, the decoded shot
+        metrics are overlaid on every frame. They are consumed (cleared) here
+        so a later video-mode clip is never annotated with stale numbers.
         """
+        # Consume the LM shot metrics for THIS clip up front: clearing before
+        # the "no frames" short-circuit guarantees a later clip is never
+        # overlaid even if this save produced nothing.
+        lm_metrics = self._pending_lm_metrics
+        self._pending_lm_metrics = None
         if not self.recording_frames1 or not self.recording_frames2:
             print("No frames to save")
             return
@@ -489,6 +504,8 @@ class GolfSwingAnalyzer:
 
         for frame1, frame2 in zip(self.recording_frames1, self.recording_frames2):
             combined = self.combine_frames_side_by_side(frame1, frame2)
+            if lm_metrics:
+                combined = self._draw_lm_overlay(combined, lm_metrics)
             out.write(combined)
 
         out.release()
@@ -667,6 +684,39 @@ class GolfSwingAnalyzer:
                 self._begin_swing_recording(event)
                 started = True
         return started
+
+    def _draw_lm_overlay(self, frame, metrics):
+        """Draw decoded launch-monitor metrics as a top-left text block.
+
+        cv2 draws in place, so this annotates the passed frame and returns it.
+        Metrics render as stacked "key: value" lines; floats get one decimal,
+        non-floats str(). A dark filled rect behind the text keeps it legible
+        over bright video. Empty/None metrics draw nothing.
+        """
+        if not metrics:
+            return frame
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale, thickness = 0.6, 2
+        lines = []
+        for key, value in metrics.items():
+            # Floats get one decimal; everything else renders via str().
+            text = (f"{key}: {value:.1f}" if isinstance(value, float)
+                    else f"{key}: {value}")
+            lines.append(text)
+        # Fixed vertical step between lines; measure widths to size the rect.
+        step = 24
+        max_w = max(cv2.getTextSize(t, font, scale, thickness)[0][0]
+                    for t in lines)
+        x0, y0 = 10, 10 + step          # first baseline sits one step down
+        top = y0 - step                  # top of the first line's cell
+        # Dark backing rect (small padding) so white text reads over bright video.
+        cv2.rectangle(frame, (x0 - 6, top - 6),
+                      (x0 + max_w + 6, top + step * len(lines) + 6),
+                      (0, 0, 0), -1)
+        for i, text in enumerate(lines):
+            cv2.putText(frame, text, (x0, y0 + i * step), font, scale,
+                        (255, 255, 255), thickness)
+        return frame
 
     def _begin_swing_recording(self, event):
         """Snapshot the ring buffer as pre-roll and start post-roll capture.
