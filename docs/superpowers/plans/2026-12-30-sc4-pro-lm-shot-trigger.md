@@ -807,7 +807,18 @@ git commit -m "feat(lm): --lm/--lm-address entry point; sync + docs"
 
 ---
 
-### Task 7: Shot-packet decode  ⚠️ BLOCKED ON GARAGE PROBE LOGS
+### Task 7: Shot-packet decode  (scope revised 2026-12-30 — protocol discovered)
+
+> **Scope revision (2026-12-30).** The SC4 Pro is **not push-only**: it
+> requires a command protocol (handshake + `ShotReady` arming; on a ball hit it
+> pushes only `seq=1`, the host pulls `seq 2–6` via `ShotDataRequest` and
+> re-arms). Reverse-engineered into `sc4pro_protocol.py` (Task 7a, commit
+> `ce14125`); `lm_probe.py` now arms the device automatically, so the garage
+> probe will capture shot data. The packet layout is therefore **known** — the
+> remaining discovery work is *validation* against the user's real device:
+> field units (imperial vs metric), spin units, and the ball-struck-vs-practice
+> distinction. Task 7 now = wire `sc4pro_protocol.decode_shot` into the client
+> + validate against the garage log, rather than reverse-engineer from scratch.
 
 **Files:**
 - Modify: `voicecaddie_lm.py` (`_decode_shot`, dedup refinement)
