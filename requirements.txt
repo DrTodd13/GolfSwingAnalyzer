@@ -1,2 +1,3 @@
 opencv-python>=4.8.1.78
 numpy>=1.24.0
+bleak>=3.0  # BLE client for the SC4 Pro launch monitor (lm_probe.py + integration)
