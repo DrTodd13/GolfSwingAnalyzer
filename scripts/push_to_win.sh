@@ -8,6 +8,9 @@
 # config.py is deliberately NOT synced: the Windows laptop owns its own copy
 # (machine-specific camera IDs/resolution). tests/ IS synced so parity checks
 # can run on Windows.
+#
+# sc4pro_protocol.py IS synced: lm_probe.py and voicecaddie_lm.py import it,
+# so the Windows host needs it alongside them.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,7 +25,7 @@ cd "$REPO"
 tar czf - \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
   golf_swing_analyzer.py swing_detection.py run_analyzer.py metrics_writer.py run_batch.bat \
-  lm_probe.py voicecaddie_lm.py requirements.txt README.md tests/ \
+  lm_probe.py sc4pro_protocol.py voicecaddie_lm.py requirements.txt README.md tests/ \
   | ssh -o BatchMode=yes "$TARGET" "cd /d $WIN_DIR && tar xzf -"
 
 echo "Pushed to $TARGET:$WIN_DIR"
