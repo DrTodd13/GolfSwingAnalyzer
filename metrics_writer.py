@@ -11,7 +11,8 @@ Record schema (one JSON object per line; "type" discriminates):
     heartbeat {"type": "heartbeat", "t": <unix seconds>, "fps": <float>,
                "frame_count": <int>, "is_recording": <bool>}
     event     {"type": "event", "start_frame": <int>, "peak_frame": <int>,
-               "end_frame": <int>, "confidence": <float>, "emit_index": <int>}
+               "end_frame": <int>, "confidence": <float>, "emit_index": <int>,
+               "source": "video"|"lm", "lm_metrics": <object> (lm only)}
     frame     {"type": "frame", "index": <int>, "energy": <float>,
                "centroid": [x, y] | null, "spread": <float> | null}
 
@@ -58,17 +59,27 @@ class MetricsWriter:
             "is_recording": bool(is_recording),
         })
 
-    def write_event(self, event, emit_index):
+    def write_event(self, event, emit_index, source="video", lm_metrics=None):
         """One closed swing. emit_index is the event's position (0-based) in
-        analyzer.events, letting a reader join records with the event stream."""
-        self._write({
+        analyzer.events, letting a reader join records with the event stream.
+
+        source tags the trigger: "video" (motion detection) or "lm" (launch
+        monitor). lm_metrics is the additive SC4 Pro payload (ball_speed,
+        carry, ...); it is omitted entirely when None so video-only records
+        stay byte-identical to the pre-LM schema.
+        """
+        record = {
             "type": "event",
             "start_frame": int(event.start_frame),
             "peak_frame": int(event.peak_frame),
             "end_frame": int(event.end_frame),
             "confidence": float(event.confidence),
             "emit_index": int(emit_index),
-        })
+            "source": str(source),
+        }
+        if lm_metrics is not None:
+            record["lm_metrics"] = dict(lm_metrics)
+        self._write(record)
 
     def write_frame(self, index, energy, centroid):
         """One processed frame (suppressed unless frames=True).

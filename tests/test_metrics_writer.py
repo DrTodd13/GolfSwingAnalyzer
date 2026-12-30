@@ -68,7 +68,8 @@ def test_heartbeat_and_event_records(tmp_path):
     assert recs[0] == {"type": "heartbeat", "t": 1000.0, "fps": 29.7,
                        "frame_count": 42, "is_recording": False}
     assert recs[1] == {"type": "event", "start_frame": 200, "peak_frame": 230,
-                       "end_frame": 242, "confidence": 0.84, "emit_index": 0}
+                       "end_frame": 242, "confidence": 0.84, "emit_index": 0,
+                       "source": "video"}
 
 
 def test_frame_spread_is_centroid_displacement(tmp_path):
@@ -182,3 +183,28 @@ def test_run_stops_at_duration_and_heartbeats(tmp_path, monkeypatch):
     hb = [r for r in _read_jsonl(path) if r["type"] == "heartbeat"]
     assert len(hb) >= 1
     assert hb[0]["frame_count"] >= 1
+
+
+def _event():
+    return SwingEvent(start_frame=10, end_frame=40, peak_frame=25,
+                      confidence=0.9)
+
+
+def test_write_event_defaults_source_video(tmp_path):
+    w = MetricsWriter(str(tmp_path / "m.jsonl"))
+    w.write_event(_event(), emit_index=0)
+    w.close()
+    rec = json.loads((tmp_path / "m.jsonl").read_text().splitlines()[-1])
+    assert rec["type"] == "event"
+    assert rec["source"] == "video"
+    assert "lm_metrics" not in rec
+
+
+def test_write_event_lm_metrics_present(tmp_path):
+    w = MetricsWriter(str(tmp_path / "m2.jsonl"))
+    w.write_event(_event(), emit_index=1, source="lm",
+                  lm_metrics={"ball_speed": 142.3, "carry": 250})
+    w.close()
+    rec = json.loads((tmp_path / "m2.jsonl").read_text().splitlines()[-1])
+    assert rec["source"] == "lm"
+    assert rec["lm_metrics"] == {"ball_speed": 142.3, "carry": 250}
