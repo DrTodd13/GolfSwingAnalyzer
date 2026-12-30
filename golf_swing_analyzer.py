@@ -9,9 +9,10 @@ from collections import deque
 from datetime import datetime
 import os
 import json
+import queue
 import time
 import threading
-from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector
+from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector, SwingEvent
 from metrics_writer import MetricsWriter
 try:
     import tkinter as tk
@@ -153,6 +154,11 @@ class GolfSwingAnalyzer:
     # disables logging. Class-level default so __new__-built test instances
     # don't AttributeError when a method checks it before __init__ ran.
     metrics_writer = None
+    # Launch-monitor client (voicecaddie_lm.VoiceCaddieLM); None disables LM
+    # mode, where video motion detection drives recording instead. Class-level
+    # default so __new__-built test instances don't AttributeError when
+    # process_frame/run check it before __init__ ran.
+    lm_client = None
     # Batch-capture defaults (Task 2). Class-level so __new__-built test
     # instances get them without __init__ running, matching the convention
     # above. Invariant: batch_dir is not None => saved_paths is a list
@@ -166,7 +172,7 @@ class GolfSwingAnalyzer:
                  buffer_seconds=5, cooldown_seconds=3, motion_threshold=500,
                  fps=30, resolution_camera1=(640, 480), resolution_camera2=(640, 480), 
                  post_swing_seconds=2, batch_count=0, roi_box=(0.5, 0.8, 0.05, 0.1), downscale_factor=0.3,
-                 metrics_writer=None):
+                 metrics_writer=None, lm_client=None):
 #                 post_swing_seconds=2, roi_box=(int((640/2)-80),int(480-150),int((640/2)+80),int(480 - 1)), downscale_factor=0.3):
 #                 post_swing_seconds=2, roi_box=(int((640/2)-35),int(480-100),int((640/2)+35),int(480 - 30)), downscale_factor=0.3):
         """
@@ -192,6 +198,10 @@ class GolfSwingAnalyzer:
             metrics_writer: Optional MetricsWriter (metrics_writer.py). When
                 set, heartbeats, events, and (if it logs frames) per-frame
                 motion records are appended to its JSONL file.
+            lm_client: Optional VoiceCaddieLM (voicecaddie_lm.py). When set,
+                the LM shot queue is the sole clip trigger (video motion
+                detection is disabled) and run()/cleanup() manage its
+                lifecycle.
         """
         self.camera1_id = camera1_id
         self.camera2_id = camera2_id
@@ -238,6 +248,12 @@ class GolfSwingAnalyzer:
         self.roi_box = roi_box  # Region of interest box (x, y, w, h)
         self.downscale_factor = downscale_factor  # Factor to downscale frames for processing
         self.metrics_writer = metrics_writer  # JSONL sink; None disables
+        # LM shot-queue state. _pending_lm_* carry the trigger shot's payload
+        # to the clip overlay (Task 5); _pending_lm_source defaults to "video"
+        # so a clip with no LM event still records a source.
+        self.lm_client = lm_client
+        self._pending_lm_metrics = None
+        self._pending_lm_source = "video"
         # Batch-capture state (Task 2). batch_total=0 keeps the legacy
         # unlimited-monitoring behavior; >=1 arms batch mode. idle_timeout_s
         # and _last_detection_time backstop an idle garage session: run()
@@ -560,12 +576,22 @@ class GolfSwingAnalyzer:
             self.metrics_writer.write_frame(self.frame_count, fm.energy,
                                              fm.centroid)
         if detect:
-            event = self._process_motion(fm.energy, fm.centroid,
-                                         shape=fm.shape)
-            if event is not None:
-                self._begin_swing_recording(event)
-            elif self.is_recording:
-                self._advance_swing_recording()
+            if self.lm_client is not None:
+                # LM mode: the launch monitor is the sole trigger. Per-frame
+                # motion metrics still logged above; the video detector is
+                # untouched. A shot that starts a clip must not also advance
+                # it on the same frame (begin XOR advance), so the frame that
+                # triggered recording isn't double-appended as post-roll 1.
+                started = self._drain_lm_shots()
+                if self.is_recording and not started:
+                    self._advance_swing_recording()
+            else:
+                event = self._process_motion(fm.energy, fm.centroid,
+                                             shape=fm.shape)
+                if event is not None:
+                    self._begin_swing_recording(event)
+                elif self.is_recording:
+                    self._advance_swing_recording()
 
         return True
 
@@ -590,15 +616,57 @@ class GolfSwingAnalyzer:
             FrameMotion(energy=energy, centroid=centroid, shape=shape),
             ball_present=ball_present)
         if event is not None:
-            self.events.append(event)
-            # Idle backstop clock: reset on every detection event -- NOT on
-            # saved clips -- so a user who keeps swinging (even while clips
-            # are dropping) is never timed out.
-            self._last_detection_time = time.monotonic()
-            if self.metrics_writer is not None:
-                self.metrics_writer.write_event(event,
-                                                 emit_index=len(self.events) - 1)
+            self._record_swing_event(event, source="video")
         return event
+
+    def _record_swing_event(self, event, source, lm_metrics=None):
+        """Append a closed swing and log it to the metrics writer.
+
+        Shared record path for both triggers: _process_motion (video, source
+        "video") and _drain_lm_shots (launch monitor, source "lm" with the
+        additive lm_metrics payload). Resets the idle backstop clock on every
+        event -- NOT on saved clips -- so a user who keeps swinging is never
+        timed out even while clips are dropping.
+        """
+        self.events.append(event)
+        self._last_detection_time = time.monotonic()
+        if self.metrics_writer is not None:
+            self.metrics_writer.write_event(event, emit_index=len(self.events) - 1,
+                                             source=source, lm_metrics=lm_metrics)
+
+    def _drain_lm_shots(self):
+        """Drain the LM shot queue; return True if a shot started a clip.
+
+        Stale shots (older than buffer_seconds) are discarded: the ring buffer
+        no longer covers them. Only ball-hit shots trigger recording (user
+        decision #2); a non-hit notification is logged and skipped. The first
+        accepted shot snapshots the buffer via _begin_swing_recording, so the
+        caller must not also advance the same frame (begin XOR advance).
+        """
+        started = False
+        while True:
+            try:
+                shot = self.lm_client.shot_queue.get_nowait()
+            except queue.Empty:
+                break
+            age = time.monotonic() - shot.arrival
+            if age > self.buffer_seconds:
+                print(f"LM shot stale ({age:.1f}s old); discarding")
+                continue
+            if not shot.ball_hit:
+                # Not a swing: the LM reported a non-ball-hit notification.
+                print("[lm] skipping non-ball-hit shot")
+                continue
+            event = SwingEvent(start_frame=0, end_frame=self.frame_count,
+                               peak_frame=self.frame_count,
+                               confidence=shot.confidence)
+            self._pending_lm_metrics = shot.metrics
+            self._pending_lm_source = "lm"
+            self._record_swing_event(event, source="lm", lm_metrics=shot.metrics)
+            if not self.is_recording:
+                self._begin_swing_recording(event)
+                started = True
+        return started
 
     def _begin_swing_recording(self, event):
         """Snapshot the ring buffer as pre-roll and start post-roll capture.
@@ -924,7 +992,13 @@ class GolfSwingAnalyzer:
                 print(f"Camera 1 frame size: {frame1.shape}")  # (height, width, channels)
             if ret2:
                 print(f"Camera 2 frame size: {frame2.shape}")
-            
+
+            # LM mode: start the BLE client on its own thread so it scans and
+            # connects while the frame loop runs; shots arrive via
+            # _drain_lm_shots in process_frame.
+            if self.lm_client is not None:
+                self.lm_client.start()
+
             while True:
                 success = self.process_frame()
                 if not success:
@@ -1016,6 +1090,10 @@ class GolfSwingAnalyzer:
             thread.join(timeout=2.0)
             if thread.is_alive():
                 print("Warning: slow camera thread did not stop before cap release")
+        # Stop the launch-monitor client so its BLE thread doesn't outlive the
+        # session. (It never touches the caps, but a clean shutdown stops it.)
+        if self.lm_client is not None:
+            self.lm_client.stop()
         # Stream ended mid post-roll (e.g. Ctrl-C): save the partial clip
         # instead of dropping the detected swing. run() calls cleanup() in
         # its finally block, so this also covers crashes.
