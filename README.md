@@ -74,6 +74,34 @@ On the Windows laptop, double-click `run_batch.bat`. It captures 5 swings into
 - Stop early with `q` or Ctrl-C — an in-progress clip is still saved
 - A 15-minute no-swing idle backstop ends an idle session automatically
 
+### Launch Monitor (SC4 Pro) Shot Trigger
+
+With `--lm`, the VoiceCaddie SC4 Pro launch monitor becomes the **sole** shot
+trigger. Each ball-struck shot reported over BLE saves one swing clip from the
+pre-swing ring buffer; every decoded packet metric is logged to JSONL as
+`lm_metrics` and overlaid on the clip. Video motion detection is not a trigger
+in this mode.
+
+```bash
+python run_analyzer.py --lm                          # scan for the monitor
+python run_analyzer.py --lm --lm-address E0:53:70:5E:20:E6   # connect directly
+```
+
+- **One BLE central at a time.** The monitor can only be held by one central.
+  Close the Voice Caddie S phone app (and any other device connected to it)
+  before running `--lm`, or the connect fails with a "device is already
+  connected" hint and the client retries in the background.
+- **Ball-struck gating.** Only ball-struck shots start a clip; non-hit
+  notifications are logged and skipped.
+- **Stale shots are dropped.** A shot drained while the loop is busy (e.g.
+  encoding) is older than the buffer and discarded with a log rather than
+  saved as a clip that missed the swing.
+- **Capture the protocol.** Run `lm_probe.py` to log raw BLE notifications to
+  `lm_probe_*.jsonl`; the shot decode is finalized from those logs (design:
+  `docs/superpowers/specs/2026-12-29-sc4-pro-launch-monitor-design.md`).
+- **Buffer sizing.** In LM mode `BUFFER_SECONDS` must cover notification
+  latency plus swing duration (~5 s recommended; measure with the probe).
+
 ## Running on the Windows Execution Host
 
 The Linux repo is the single source of truth; the Windows laptop

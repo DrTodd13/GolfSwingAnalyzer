@@ -10,8 +10,8 @@ from metrics_writer import MetricsWriter
 import config
 
 
-def main():
-    """Run the analyzer with configuration from config.py"""
+def build_parser():
+    """Build the CLI argument parser (extracted from main() for testability)."""
     parser = argparse.ArgumentParser(
         description="Run the Golf Swing Analyzer; defaults come from config.py.")
     parser.add_argument("--no-display", action="store_true",
@@ -26,6 +26,16 @@ def main():
                         help="capture N swings into a per-session directory (forces a display)")
     parser.add_argument("--capture", action="store_true",
                         help="manually label swings with keypresses (forces a display)")
+    parser.add_argument("--lm", action="store_true",
+                        help="use the SC4 Pro launch monitor as the sole shot trigger")
+    parser.add_argument("--lm-address", metavar="MAC",
+                        help="connect directly to this BLE address (skip scan)")
+    return parser
+
+
+def main():
+    """Run the analyzer with configuration from config.py"""
+    parser = build_parser()
     args = parser.parse_args()
     if args.metrics_frames and args.metrics is None:
         parser.error("--metrics-frames requires --metrics")
@@ -58,6 +68,14 @@ def main():
         metrics_writer = MetricsWriter(args.metrics,
                                         frames=args.metrics_frames)
 
+    # LM mode: the launch monitor is the sole shot trigger. Constructed lazily
+    # so a run without --lm never imports/starts BLE. run()/cleanup() manage
+    # its lifecycle (Task 4).
+    lm_client = None
+    if args.lm:
+        from voicecaddie_lm import VoiceCaddieLM
+        lm_client = VoiceCaddieLM(address=args.lm_address)
+
     analyzer = GolfSwingAnalyzer(
         camera1_id=config.CAMERA1_ID,
         camera2_id=config.CAMERA2_ID,
@@ -71,6 +89,7 @@ def main():
         post_swing_seconds=config.POST_SWING_SECONDS,
         metrics_writer=metrics_writer,
         batch_count=args.batch if args.batch is not None else 0,
+        lm_client=lm_client,
     )
     
     try:

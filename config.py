@@ -11,6 +11,10 @@ CAMERA2_ID = 1  # Back-facing camera (typically USB camera 1)
 OUTPUT_DIR = "output"  # Directory where swing videos will be saved
 
 # Recording Configuration
+# In LM mode (--lm), BUFFER_SECONDS must cover the launch monitor's shot
+# notification latency plus the swing duration, or a ball-struck shot can
+# arrive after its own pre-roll is gone. Measure with lm_probe.py; ~5 s is a
+# reasonable start. Value is unchanged here (the laptop owns its copy).
 BUFFER_SECONDS = 3  # Seconds of video to capture BEFORE swing detection
 COOLDOWN_SECONDS = 5  # Seconds to wait after a swing before detecting the next one
 POST_SWING_SECONDS = 2  # Seconds to record AFTER motion stops

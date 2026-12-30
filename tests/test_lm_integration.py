@@ -147,3 +147,20 @@ def test_save_video_clears_pending_metrics(tmp_path):
     # tmp_path is the Path _analyzer stringifies into ana.output_dir; save
     # writes the clip there. (ana.output_dir is a str, so it has no .glob.)
     assert list(tmp_path.glob("swing_*.mp4"))  # clip written
+
+# CLI flag acceptance. Parser-level, not main(): main() opens cameras and
+# would be flaky in CI. build_parser() is the extracted helper (Task 6).
+def test_lm_flag_accepted():
+    from run_analyzer import build_parser
+    args = build_parser().parse_args(
+        ["--lm", "--no-display", "--duration", "0.1"])
+    assert args.lm is True
+
+
+def test_lm_address_accepted():
+    from run_analyzer import build_parser
+    args = build_parser().parse_args(
+        ["--lm", "--lm-address", "e0:53:70:5e:20:e6",
+         "--no-display", "--duration", "0.1"])
+    assert args.lm is True
+    assert args.lm_address == "e0:53:70:5e:20:e6"
