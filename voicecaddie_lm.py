@@ -1,20 +1,23 @@
 """VoiceCaddie SC4 Pro launch-monitor client.
 
 This module turns BLE traffic from the SC4 Pro into typed shot events. The
-pure core (``ShotInfo``, ``ShotDeduper``) lands first; the BLE lifecycle client
-(``VoiceCaddieLM``) is Task 2; shot decoding (``_decode_shot``) is a Task 7
-stub until the garage probe reveals the packet layout.
+BLE lifecycle client (``VoiceCaddieLM``) scans -> connects -> subscribes, then
+drives the device's active command protocol through the shared ``Sc4ProDriver``
+(handshake + ShotReady arming, per-shot pull of sub-packets 2..6, re-arm). Each
+complete shot arrives via the driver's on_shot callback and is published on
+``shot_queue`` as a ``ShotInfo`` for the analyzer to drain.
 
-The client architecture (thread + queue + detection-seam integration) is
-stable regardless of the unknown packet layout, so the pure parts are built
-and tested before the decode is known.
+The pure core (``ShotInfo``, ``ShotDeduper``) is independent of the wire
+format; the driver + ``sc4pro_protocol`` own the decode.
 """
 import asyncio
 import queue
 import threading
+import time
 from dataclasses import dataclass
 
 from lm_probe import matches_device, scan_devices, ScannedDevice
+from sc4pro_driver import Sc4ProDriver
 
 try:
     from bleak import BleakClient
@@ -79,18 +82,17 @@ class VoiceCaddieLM:
     4). Every wait is stop-aware so ``stop()`` can join promptly instead of
     blocking on a long backoff or poll interval.
 
-    The architecture is independent of the unknown shot-packet layout:
-    ``_decode_shot`` is an interface stub (Task 7 fills it in) and ``decode_fn``
-    lets tests inject a decoder without any BLE.
+    The driver (``Sc4ProDriver``) owns the wire protocol: it arms the device,
+    pulls each shot's sub-packets, and emits a complete shot through
+    ``_on_driver_shot``, which builds a ``ShotInfo`` and queues it.
     """
 
     def __init__(self, scan_timeout=8.0, connect_timeout=10.0, poll_interval=0.5,
-                 address=None, decode_fn=None, client_factory=None):
+                 address=None, client_factory=None):
         self.scan_timeout = scan_timeout
         self.connect_timeout = connect_timeout
         self.poll_interval = poll_interval
         self.address = address
-        self._decode_fn = decode_fn
         self.shot_queue = queue.Queue()
         self._deduper = ShotDeduper()
         self.hints = []
@@ -132,27 +134,21 @@ class VoiceCaddieLM:
         self.hints.append(hint)
         print(f"[lm] hint: {hint}")
 
-    # ---- packet handling ----
+    # ---- shot emission (from the driver) ----
 
-    def _handle_packet(self, char_uuid, payload):
-        """Decode one GATT value, dedup, and queue on an accepted shot.
+    def _on_driver_shot(self, index, fields):
+        """Turn one complete decoded shot into a queued ShotInfo.
 
-        A decode error is logged and swallowed: one malformed characteristic
-        must not kill the client thread.
+        Called by the driver (on the client's event-loop thread) after it has
+        pulled sub-packets 2..6 and merged in the seq=1 metadata. The SC4 Pro
+        pushes only on a ball-struck detection (the protocol carries no
+        practice/air-swing flag), so ball_hit is True for every report; the
+        shot index is the dedup key.
         """
-        decode = self._decode_fn or self._decode_shot
-        try:
-            shot = decode(char_uuid, payload)
-        except Exception as exc:
-            print(f"[lm] decode error on {char_uuid}: {exc}")
-            return
-        if shot is not None and self._deduper.should_accept(shot):
+        shot = ShotInfo(ball_hit=True, arrival=time.monotonic(),
+                        metrics=fields, shot_id=str(index))
+        if self._deduper.should_accept(shot):
             self.shot_queue.put(shot)
-
-    def _decode_shot(self, char_uuid, payload):
-        """Interface only: the default decode returns None. Task 7 replaces this
-        with the real SC4 Pro packet decode."""
-        return None
 
     # ---- lifecycle ----
 
@@ -206,34 +202,28 @@ class VoiceCaddieLM:
             waited += 0.1
 
     async def _run_session(self, client):
-        """One connection lifetime: subscribe to every pushable characteristic,
-        poll readable ones, and route changed values through _handle_packet.
+        """One connection lifetime: subscribe to the device's notify
+        characteristics, run the SC4 Pro handshake (arming), and route
+        notifications through the driver until disconnect or stop.
 
-        Disconnects in the finally block so the client cleans up when the loop
-        exits on stop() or a dropped connection.
+        The driver pulls sub-packets 2..6 and re-arms after each shot, emitting
+        complete shots via _on_driver_shot. Disconnects in the finally block so
+        the client cleans up when the loop exits.
         """
         self._client = client
-        readables = {}
+        driver = Sc4ProDriver(client, log=None, on_shot=self._on_driver_shot)
+        driver.bind(asyncio.get_running_loop())
         try:
             for service in client.services:
                 for char in service.characteristics:
-                    props = set(char.properties)
-                    if "notify" in props or "indicate" in props:
-                        await client.start_notify(char, self._on_notify)
-                    elif "read" in props:
-                        readables[str(char.uuid)] = None
+                    props = {str(p).lower() for p in char.properties}
+                    if props & {"notify", "indicate"}:
+                        await client.start_notify(char, driver.on_notify)
+            # Arm the device (handshake + ShotReady). Raises if no writable TX
+            # characteristic exists; _async_main catches it and reconnects.
+            await driver.start()
+            print("[lm] SC4 Pro armed (handshake + ShotReady done).")
             while client.is_connected and not self._stop.is_set():
-                for service in client.services:
-                    for char in service.characteristics:
-                        uid = str(char.uuid)
-                        if uid in readables:
-                            try:
-                                value = bytes(await client.read_gatt_char(char))
-                            except Exception:
-                                continue
-                            if readables[uid] != value:
-                                readables[uid] = value
-                                self._handle_packet(uid, value)
                 await asyncio.sleep(self.poll_interval)
         finally:
             if client.is_connected:
@@ -241,10 +231,6 @@ class VoiceCaddieLM:
                     await client.disconnect()
                 except Exception:
                     pass
-
-    def _on_notify(self, char, data):
-        # bleak invokes notification callbacks as cb(char, data); data is bytes.
-        self._handle_packet(str(char.uuid), bytes(data))
 
     def stop(self):
         self._stop.set()

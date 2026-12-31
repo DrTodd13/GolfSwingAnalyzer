@@ -1,8 +1,13 @@
 # tests/test_voicecaddie_lm.py
+import asyncio
 import queue
+import struct
 import threading
 import time
 
+import pytest
+import sc4pro_protocol as sc4
+from sc4pro_driver import Sc4ProDriver
 from voicecaddie_lm import ShotInfo, ShotDeduper, VoiceCaddieLM
 
 
@@ -66,31 +71,200 @@ class _FakeClient:
         pass
 
 
-def _decode_to_shot(char_uuid, payload):
-    return ShotInfo(ball_hit=True, arrival=0.0, metrics={"ball_speed": 142.0},
-                    shot_id="X")
+# --- driver integration test scaffolding -------------------------------
+# Synthetic SC4 Pro shot packets. The byte layout matches the device wire
+# format (pinned by tests/test_sc4pro_protocol.py); the flight numbers are the
+# real values captured from the garage probe, packed as float32 so the decode
+# assertions are exact.
 
 
-def test_handle_packet_decodes_and_queues():
-    # decode_fn is injected; _handle_packet must call it, dedup, and queue.
-    lm = VoiceCaddieLM(decode_fn=_decode_to_shot)
-    lm._handle_packet("0000fffe", b"\x01\x02")
+def _f32(x):
+    return struct.pack("<f", x)
+
+
+def _shot_packet(index, seq, payload13):
+    """20-byte shot packet: [0x53][0x73][index u16LE][seq u8][payload 13B][0x45][cs]."""
+    pkt = bytearray(20)
+    pkt[0] = 0x53
+    pkt[1] = sc4.CMD_SHOT
+    pkt[2] = index & 0xFF
+    pkt[3] = (index >> 8) & 0xFF
+    pkt[4] = seq
+    pkt[5:18] = payload13
+    pkt[18] = 0x45
+    pkt[19] = sc4.checksum(pkt)
+    return bytes(pkt)
+
+
+def _shot_packets(index=0):
+    """The six sub-packets of one shot, as full packets keyed by seq."""
+    seq1 = bytes([26, 12, 31, 13, 22, 39, 0, 3]) + _f32(17.5) + bytes([0])
+    seq2 = _f32(1000.0) + _f32(20.0) + _f32(59.589) + bytes([0])
+    seq3 = _f32(44.0) + _f32(17.0) + _f32(191.64) + bytes([0])
+    seq4 = _f32(200.0) + _f32(35.0) + _f32(4400.0) + bytes([0])
+    seq5 = _f32(-1.9) + _f32(19.4) + bytes([0xD3, 0x00, 0x30, 0x00, 0x00])
+    seq6 = struct.pack("<Hhhhh", 4379, 562, 732, 128, -70) + bytes([0, 0, 0])
+    payloads = {1: seq1, 2: seq2, 3: seq3, 4: seq4, 5: seq5, 6: seq6}
+    return {seq: _shot_packet(index, seq, p) for seq, p in payloads.items()}
+
+
+def _ack_packet(cmd):
+    pkt = bytearray(20)
+    pkt[0] = 0x53
+    pkt[1] = cmd
+    pkt[2] = 0x01          # status byte; the driver matches acks by cmd only
+    pkt[18] = 0x45
+    pkt[19] = sc4.checksum(pkt)
+    return bytes(pkt)
+
+
+class _FakeChar:
+    def __init__(self, uuid, properties):
+        self.uuid = uuid
+        self.properties = list(properties)
+        self.descriptors = []
+        self.handle = 0
+
+
+class _FakeService:
+    def __init__(self, uuid, chars):
+        self.uuid = uuid
+        self.characteristics = chars
+        self.description = ""
+
+
+class _FakeSc4Client:
+    """Simulates an SC4 Pro over BLE: acks every command, pushes the seq=1
+    sub-packet on a ball hit, and answers ShotDataRequest(N) with sub-packet
+    N+1 (N=6 is a no-op terminator)."""
+
+    def __init__(self):
+        self.services = [_FakeService(sc4.SERVICE_UUID, [
+            _FakeChar(sc4.TX_UUID, {"write"}),
+            _FakeChar(sc4.RX_UUID, {"notify"}),
+        ])]
+        self.is_connected = True
+        self.address = "e0:53:70:5e:20:e6"
+        self._rx_char = self.services[0].characteristics[1]
+        self._notify_cb = None
+        self.written = []
+        self.shot_packets = _shot_packets(0)
+
+    async def write_gatt_char(self, char, packet, response=False):
+        packet = bytes(packet)
+        self.written.append(packet)
+        cmd = packet[1]
+        if cmd == sc4.CMD_SHOT:
+            seq = packet[4]
+            if 1 <= seq <= 5:
+                self._push(self.shot_packets[seq + 1])
+        else:
+            self._push(_ack_packet(cmd))
+
+    async def start_notify(self, char, cb):
+        if str(char.uuid).lower() == sc4.RX_UUID.lower():
+            self._notify_cb = cb
+
+    async def connect(self):
+        self.is_connected = True
+
+    async def disconnect(self):
+        self.is_connected = False
+
+    def _push(self, packet):
+        if self._notify_cb is not None:
+            self._notify_cb(self._rx_char, packet)
+
+
+def test_on_driver_shot_builds_and_queues():
+    # The client's shot-emission seam: a complete decoded shot becomes a
+    # ShotInfo with ball_hit=True, the index as shot_id, merged metrics.
+    lm = VoiceCaddieLM()
+    lm._on_driver_shot(7, {"ball_speed": 59.589, "carry": 191.64, "club": 3})
     assert lm.shot_queue.qsize() == 1
     shot = lm.shot_queue.get()
     assert shot.ball_hit is True
-    assert shot.metrics["ball_speed"] == 142.0
+    assert shot.shot_id == "7"
+    assert shot.metrics["ball_speed"] == 59.589
 
 
-def test_handle_packet_decode_none_does_not_queue():
-    lm = VoiceCaddieLM(decode_fn=lambda char_uuid, payload: None)
-    lm._handle_packet("0000fffe", b"\x00\x01")
-    assert lm.shot_queue.qsize() == 0
+def test_on_driver_shot_dedup_same_index_rejected():
+    # A re-pushed shot (same index) within the dedup window is collapsed.
+    lm = VoiceCaddieLM()
+    lm._on_driver_shot(7, {"ball_speed": 59.589})
+    lm._on_driver_shot(7, {"ball_speed": 59.589})
+    assert lm.shot_queue.qsize() == 1
+
+
+def test_on_driver_shot_distinct_index_accepted():
+    lm = VoiceCaddieLM()
+    lm._on_driver_shot(7, {"ball_speed": 59.589})
+    lm._on_driver_shot(8, {"ball_speed": 60.1})
+    assert lm.shot_queue.qsize() == 2
+
+
+def test_driver_arms_pulls_and_emits_shot():
+    # Full driver path: handshake arms the device, a seq=1 push triggers the
+    # pull of sub-packets 2..6, and on_shot receives the merged decode.
+    async def scenario():
+        client = _FakeSc4Client()
+        emitted = []
+        driver = Sc4ProDriver(
+            client, log=None,
+            on_shot=lambda idx, fields: emitted.append((idx, fields)))
+        driver.bind(asyncio.get_running_loop())
+        # Wire the fake's notify callback (the real client does this in
+        # _run_session) so acks and shot packets reach the driver.
+        await client.start_notify(client.services[0].characteristics[1],
+                                  driver.on_notify)
+        await driver.start()
+        # Handshake command sequence: Sync, DS2, DS1, Eq, DS2, DS2, DS1, SR, SR.
+        cmds = [p[1] for p in client.written]
+        assert cmds == [sc4.CMD_SYNC, sc4.CMD_DS2, sc4.CMD_DS1, sc4.CMD_EQ,
+                        sc4.CMD_DS2, sc4.CMD_DS2, sc4.CMD_DS1,
+                        sc4.CMD_SHOT_READY, sc4.CMD_SHOT_READY]
+        # Ball hit: the device pushes seq=1 for index 0.
+        client._push(client.shot_packets[1])
+        for _ in range(300):
+            if emitted:
+                break
+            await asyncio.sleep(0.01)
+        assert emitted, "on_shot did not fire after the pull"
+        idx, fields = emitted[0]
+        assert idx == 0
+        assert fields["club"] == 3
+        assert fields["ball_speed"] == pytest.approx(59.589, rel=1e-3)
+        assert fields["carry"] == pytest.approx(191.64, rel=1e-3)
+        # Re-arm (ShotReady) was sent after the shot completed.
+        assert sc4.CMD_SHOT_READY in [p[1] for p in client.written]
+
+    asyncio.run(scenario())
+
+
+def test_driver_ignores_garbage_without_emitting():
+    # A malformed/non-shot notification must not crash the driver or emit.
+    async def scenario():
+        client = _FakeSc4Client()
+        emitted = []
+        driver = Sc4ProDriver(
+            client, log=None,
+            on_shot=lambda idx, fields: emitted.append((idx, fields)))
+        driver.bind(asyncio.get_running_loop())
+        await client.start_notify(client.services[0].characteristics[1],
+                                  driver.on_notify)
+        await driver.start()
+        client._push(b"\x00" * 20)                   # wrong magic byte
+        client._push(_shot_packet(0, 9, bytes(13)))  # seq=9 -> parse_shot None
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+        assert emitted == []
+
+    asyncio.run(scenario())
 
 
 def test_connected_property_tracks_fake_client():
     fake = _FakeClient()
-    lm = VoiceCaddieLM(decode_fn=_decode_to_shot,
-                       client_factory=lambda addr, **kw: fake)
+    lm = VoiceCaddieLM(client_factory=lambda addr, **kw: fake)
     # Ruling: the brief never attached the client to lm, so `connected`
     # (self._client and self._client.is_connected) could never turn True.
     # Attach the fake to exercise the property.
