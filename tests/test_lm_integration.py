@@ -126,6 +126,26 @@ def test_lm_mode_records_nothing_without_shots(tmp_path):
     assert ana._drain_lm_shots() is False
     assert ana.is_recording is False
 
+def test_second_shot_during_recording_keeps_first_clip_overlay(tmp_path):
+    # Review Important #1 regression: a second ball-struck shot arriving during
+    # the first clip's post-roll must not overwrite the in-progress clip's
+    # overlay metrics. Before the fix _drain_lm_shots set _pending_lm_metrics on
+    # every accepted shot, so the saved clip carried the SECOND ball's numbers.
+    lm = _FakeLM()
+    ana = _analyzer(tmp_path, lm_client=lm)
+    lm.shot_queue.put(ShotInfo(ball_hit=True, arrival=time.monotonic(),
+                               metrics={"ball_speed": 142.0}, shot_id="A"))
+    assert ana._drain_lm_shots() is True          # shot 1 starts the clip
+    assert ana.is_recording is True
+    assert ana._pending_lm_metrics == {"ball_speed": 142.0}
+    # Shot 2 arrives while clip 1 is still recording (post-roll window).
+    lm.shot_queue.put(ShotInfo(ball_hit=True, arrival=time.monotonic(),
+                               metrics={"ball_speed": 99.0}, shot_id="B"))
+    started = ana._drain_lm_shots()
+    assert started is False                        # no second clip mid-recording
+    # The in-progress clip's overlay still holds shot 1's metrics, not shot 2's.
+    assert ana._pending_lm_metrics == {"ball_speed": 142.0}
+
 def test_draw_lm_overlay_changes_frame(tmp_path):
     ana = _analyzer(tmp_path)
     frame = np.zeros((480, 1280, 3), np.uint8)   # combined width

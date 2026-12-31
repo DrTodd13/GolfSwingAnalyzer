@@ -13,9 +13,11 @@ OUTPUT_DIR = "output"  # Directory where swing videos will be saved
 # Recording Configuration
 # In LM mode (--lm), BUFFER_SECONDS must cover the launch monitor's shot
 # notification latency plus the swing duration, or a ball-struck shot can
-# arrive after its own pre-roll is gone. Measure with lm_probe.py; ~5 s is a
-# reasonable start. Value is unchanged here (the laptop owns its copy).
-BUFFER_SECONDS = 3  # Seconds of video to capture BEFORE swing detection
+# arrive after its own pre-roll is gone. The SC4 Pro notification latency was
+# measured at ~5.2 s (lm_probe.py, 2026-12-31 garage log), so size this at
+# latency + swing duration + margin; ~8 s is a safe start. The laptop owns its
+# own config.py (sync never overwrites it) — raise BUFFER_SECONDS there too.
+BUFFER_SECONDS = 8  # Seconds of video to capture BEFORE swing detection
 COOLDOWN_SECONDS = 5  # Seconds to wait after a swing before detecting the next one
 POST_SWING_SECONDS = 2  # Seconds to record AFTER motion stops
 

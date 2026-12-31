@@ -33,7 +33,7 @@ IDLE_TIMEOUT_SECONDS = 15 * 60
 _SLOW_FIRST_FRAME_TIMEOUT = 2.0
 
 # Manual capture mode: how much footage to keep around the labeled keypress.
-# The ring buffer holds BUFFER_SECONDS (3 s) of history, so a 2 s pre-roll
+# The ring buffer holds BUFFER_SECONDS of history, so a 2 s pre-roll
 # fits without a config change; the post-roll is longer to capture the
 # follow-through and settle after the swing.
 CAPTURE_PRE_ROLL_SECONDS = 2
@@ -659,6 +659,9 @@ class GolfSwingAnalyzer:
         decision #2); a non-hit notification is logged and skipped. The first
         accepted shot snapshots the buffer via _begin_swing_recording, so the
         caller must not also advance the same frame (begin XOR advance).
+        Only the shot that STARTS a clip owns the overlay payload: a second
+        shot arriving during post-roll is logged but must not overwrite the
+        in-progress clip's metrics (it gets no clip of its own).
         """
         started = False
         while True:
@@ -677,10 +680,13 @@ class GolfSwingAnalyzer:
             event = SwingEvent(start_frame=0, end_frame=self.frame_count,
                                peak_frame=self.frame_count,
                                confidence=shot.confidence)
-            self._pending_lm_metrics = shot.metrics
-            self._pending_lm_source = "lm"
             self._record_swing_event(event, source="lm", lm_metrics=shot.metrics)
             if not self.is_recording:
+                # Set the overlay payload only when this shot actually starts a
+                # clip; otherwise a second shot in the post-roll window would
+                # overwrite the in-progress clip's metrics (review #1).
+                self._pending_lm_metrics = shot.metrics
+                self._pending_lm_source = "lm"
                 self._begin_swing_recording(event)
                 started = True
         return started

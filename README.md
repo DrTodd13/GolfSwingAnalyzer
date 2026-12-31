@@ -100,7 +100,8 @@ python run_analyzer.py --lm --lm-address E0:53:70:5E:20:E6   # connect directly
   `lm_probe_*.jsonl`; the shot decode is finalized from those logs (design:
   `docs/superpowers/specs/2026-12-29-sc4-pro-launch-monitor-design.md`).
 - **Buffer sizing.** In LM mode `BUFFER_SECONDS` must cover notification
-  latency plus swing duration (~5 s recommended; measure with the probe).
+  latency plus swing duration plus margin. The SC4 Pro notification latency
+  measured ~5.2 s (probe, 2026-12-31 garage log), so ~8 s is a safe start.
 
 ## Running on the Windows Execution Host
 
