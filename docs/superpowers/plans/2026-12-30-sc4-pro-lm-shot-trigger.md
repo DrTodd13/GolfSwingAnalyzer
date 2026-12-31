@@ -807,7 +807,7 @@ git commit -m "feat(lm): --lm/--lm-address entry point; sync + docs"
 
 ---
 
-### Task 7: Shot-packet decode  (scope revised 2026-12-30 — protocol discovered)
+### Task 7: Shot-packet decode  (COMPLETE — Task 7b, commit `4b01685`, 2026-12-31)
 
 > **Scope revision (2026-12-30).** The SC4 Pro is **not push-only**: it
 > requires a command protocol (handshake + `ShotReady` arming; on a ball hit it
@@ -819,6 +819,15 @@ git commit -m "feat(lm): --lm/--lm-address entry point; sync + docs"
 > field units (imperial vs metric), spin units, and the ball-struck-vs-practice
 > distinction. Task 7 now = wire `sc4pro_protocol.decode_shot` into the client
 > + validate against the garage log, rather than reverse-engineer from scratch.
+>
+> **COMPLETE (Task 7b, commit `4b01685`, 2026-12-31).** `voicecaddie_lm.py`
+> wires `Sc4ProDriver` (shared `sc4pro_driver.py`) into `_run_session`;
+> `_on_driver_shot` turns each decoded shot into a queued `ShotInfo`. Ball-struck
+> gating: the device pushes only on ball-struck detection (no practice flag on
+> the wire), so `ball_hit=True` for every report; the shot index is the dedup
+> key. Validated against the garage log (`lm_probe_20261231_132229.jsonl`):
+> decode yields plausible golf numbers; latency Enter→first-data ≈ 5.15 s
+> (30 hits, 1 undetected, no outliers). Suite 107 passed.
 
 **Files:**
 - Modify: `voicecaddie_lm.py` (`_decode_shot`, dedup refinement)
