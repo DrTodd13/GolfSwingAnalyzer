@@ -97,7 +97,14 @@ class Sc4ProDriver:
         asyncio.run_coroutine_threadsafe(self._apply_club(), self._loop)
 
     async def _apply_club(self):
-        """Push the current club to the device; runs on the event loop.
+        """Push the current club to the device, then re-arm; on the event loop.
+
+        The SC4 Pro only detects shots while armed, and a DeviceSetting1 club
+        write leaves it disarmed -- the reference client's SetClubAsync sends
+        DS1(club) followed by ShotReady for exactly this reason. Without the
+        re-arm the device would ignore every subsequent swing (this is why a
+        club pick, including the one _run_session applies right after the
+        handshake, used to leave the monitor detecting nothing).
 
         _send already logs the wire-level failure (sc4_cmd_tx_failed) and
         re-raises; this wrapper logs the club-update failure and swallows it
@@ -106,6 +113,7 @@ class Sc4ProDriver:
         try:
             await self._send(sc4.CMD_DS1,
                              sc4.device_setting1(sc4.DS1_CLUB, club=self._club))
+            await self._send(sc4.CMD_SHOT_READY, sc4.shot_ready_packet())
         except Exception as exc:
             self._log.write("sc4_club_update_failed", error=str(exc))
 

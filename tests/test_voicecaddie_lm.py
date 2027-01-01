@@ -353,6 +353,36 @@ def test_set_club_sends_ds1_with_new_club():
     asyncio.run(scenario())
 
 
+def test_set_club_rearms_with_shot_ready_after_ds1():
+    # The reference client re-arms after every club change: SetClubAsync sends
+    # DeviceSetting1(club) then ShotReady, and the SC4 Pro only detects shots
+    # while armed. Without the re-arm, a club change -- including the one
+    # _run_session applies right after the handshake -- leaves the device
+    # disarmed, so it recognizes no shots at all.
+    async def scenario():
+        client = _FakeSc4Client()
+        driver = Sc4ProDriver(client, club=sc4.ClubType.W5)
+        driver.bind(asyncio.get_running_loop())
+        await client.start_notify(client.services[0].characteristics[1],
+                                  driver.on_notify)
+        await driver.start()
+        mark = len(client.written)          # commands already sent by handshake
+        driver.set_club(sc4.ClubType.W1)
+        # Wait for the club change to land, then require the ShotReady re-arm.
+        for _ in range(300):
+            tail = [p[1] for p in client.written[mark:]]
+            if sc4.CMD_DS1 in tail and sc4.CMD_SHOT_READY in tail:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("set_club did not re-arm with ShotReady")
+        tail = [p[1] for p in client.written[mark:]]
+        # The club change must be exactly DS1(club) followed by the re-arm.
+        assert tail == [sc4.CMD_DS1, sc4.CMD_SHOT_READY], tail
+
+    asyncio.run(scenario())
+
+
 def test_set_club_write_failure_is_logged_not_raised():
     # A dropped write must not raise out of the fire-and-forget scheduled
     # coroutine; the failure is logged (wire-level by _send, club-level here).

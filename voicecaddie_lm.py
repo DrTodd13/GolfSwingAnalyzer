@@ -11,12 +11,13 @@ The pure core (``ShotInfo``, ``ShotDeduper``) is independent of the wire
 format; the driver + ``sc4pro_protocol`` own the decode.
 """
 import asyncio
+import os
 import queue
 import threading
 import time
 from dataclasses import dataclass
 
-from lm_probe import matches_device, scan_devices, ScannedDevice
+from lm_probe import JsonlLog, matches_device, scan_devices, ScannedDevice
 from sc4pro_driver import Sc4ProDriver
 import sc4pro_protocol as sc4
 
@@ -101,6 +102,7 @@ class VoiceCaddieLM:
         self._thread = None
         self._client = None
         self._driver = None
+        self._log = None
         self._client_factory = client_factory or self._default_client_factory
         # Club selection defaults to the driver (W1). The analyzer's menu
         # overrides it mid-session via set_club; a choice made while
@@ -226,6 +228,21 @@ class VoiceCaddieLM:
             await asyncio.sleep(0.1)
             waited += 0.1
 
+    def _get_log(self):
+        """Lazily open the diagnostic JSONL log for this client's SC4 Pro wire
+        traffic, reused across reconnects.
+
+        The driver logs every command, ack, and shot sub-packet here so a test
+        session can be inspected offline afterwards (file-based diagnostics,
+        per the user's request -- not the console). One timestamped file per
+        client run under runs/ (created on demand)."""
+        if self._log is None:
+            os.makedirs("runs", exist_ok=True)
+            path = f"runs/lm_session_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+            self._log = JsonlLog(path)
+            self._log.write("lm_session_start", club=self._club)
+        return self._log
+
     async def _run_session(self, client):
         """One connection lifetime: subscribe to the device's notify
         characteristics, run the SC4 Pro handshake (arming), and route
@@ -236,8 +253,8 @@ class VoiceCaddieLM:
         the client cleans up when the loop exits.
         """
         self._client = client
-        driver = Sc4ProDriver(client, log=None, on_shot=self._on_driver_shot,
-                              club=self._club)
+        driver = Sc4ProDriver(client, log=self._get_log(),
+                              on_shot=self._on_driver_shot, club=self._club)
         driver.bind(asyncio.get_running_loop())
         try:
             for service in client.services:
