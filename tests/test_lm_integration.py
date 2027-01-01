@@ -276,6 +276,22 @@ def test_overlay_lines_converts_units():
     assert "apex_ft: 114.5" in lines
 
 
+def test_overlay_lines_renders_club_name():
+    # The clip panel used to print the raw ClubType byte ('club: 12'); it must
+    # print the golf name instead (the user's example: code 12 -> '4-iron').
+    # These representatives cover every naming class: driver, wood, hybrid,
+    # iron, wedge and putter.
+    from golf_swing_analyzer import lm_overlay_lines
+    for code, name in ((0, "driver"), (3, "5-wood"), (6, "3-hybrid"),
+                       (12, "4-iron"), (18, "pitching wedge"),
+                       (19, "gap wedge"), (20, "sand wedge"),
+                       (21, "lob wedge"), (22, "putter")):
+        assert lm_overlay_lines({"club": code}) == [f"club: {name}"]
+    # An out-of-range byte must not crash the overlay: fall back to the bare
+    # code rather than raising inside clip saving.
+    assert lm_overlay_lines({"club": 99}) == ["club: 99"]
+
+
 def test_overlay_lines_hides_atmospheric_and_config_fields():
     # pressure_hpa / temperature_c / is_metric are atmospheric/config metadata,
     # not shot performance: they must not render on the clip.

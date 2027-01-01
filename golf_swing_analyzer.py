@@ -14,7 +14,7 @@ import time
 import threading
 from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector, SwingEvent
 from metrics_writer import MetricsWriter
-from club_window import ClubWindow, club_label
+from club_window import ClubWindow, club_label, club_name
 try:
     import tkinter as tk
 except ImportError:
@@ -188,8 +188,10 @@ def lm_overlay_lines(metrics):
     leading 'MM/DD/YYYY h:mm:ss AM/PM' timestamp line; every other key renders
     as 'key: value' (floats to one decimal, others via str()). Keys listed in
     OVERLAY_HIDDEN_FIELDS are skipped; keys in OVERLAY_UNIT_CONVERSION are
-    scaled to mph/ft and get a unit-suffixed label. Returns [] for empty
-    metrics. If the date fields are not all present, they render as ordinary
+    scaled to mph/ft and get a unit-suffixed label. The raw 'club' byte renders
+    via club_name() as its golf name ('4-iron'), not the integer code. Returns
+    [] for empty metrics. If the date fields are not all present, they render
+    as ordinary
     'key: value' lines (no timestamp), so callers without seq=1 metadata are
     unaffected.
     """
@@ -205,6 +207,10 @@ def lm_overlay_lines(metrics):
             continue  # telemetry/mystery bytes: not shown on the clip
         if has_all_dt and key in dt_keys:
             continue  # already collapsed into the timestamp line
+        if key == "club":
+            # The device reports the club as a raw ClubType byte; show its
+            # golf name so the clip reads without decoding it by hand.
+            value = club_name(value)
         conversion = OVERLAY_UNIT_CONVERSION.get(key)
         if conversion is not None:
             multiplier, suffix = conversion

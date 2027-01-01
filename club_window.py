@@ -44,6 +44,42 @@ def club_label(code):
     return f"{name} ({group})" if group else name
 
 
+# Golf names for the clubs that have no loft number in their ClubType name.
+# Every remaining member is W/U/I + digit, so club_name derives '<n>-<type>'
+# from the enum name and this table only carries the exceptions.
+_SPECIAL_CLUB_NAMES = {
+    sc4.ClubType.W1: "driver",
+    sc4.ClubType.PW: "pitching wedge",
+    sc4.ClubType.GW: "gap wedge",
+    sc4.ClubType.SW: "sand wedge",
+    sc4.ClubType.LW: "lob wedge",
+    sc4.ClubType.PT: "putter",
+}
+_CLUB_TYPE_WORDS = {"W": "wood", "U": "hybrid", "I": "iron"}
+
+
+def club_name(code):
+    """Golf name for a ClubType byte ('4-iron'); unknown bytes render bare.
+
+    Numbered clubs take their loft off the enum name (W5 -> '5-wood', U3 ->
+    '3-hybrid', I4 -> '4-iron'): per _GROUPS the code is the truth of what
+    club was hit, so its own number names it. W1 and the lettered wedges /
+    putter use spelled-out names. An out-of-range byte falls back to its bare
+    code -- clip metadata comes from the device and must never crash render.
+    """
+    try:
+        member = sc4.ClubType(code)
+    except (ValueError, TypeError):
+        return str(code)
+    special = _SPECIAL_CLUB_NAMES.get(member)
+    if special is not None:
+        return special
+    name = member.name                      # numbered club: 'W5', 'U3', 'I4'
+    # Invariant: every non-special ClubType member is W/U/I + digit, so the
+    # prefix always has a type word here.
+    return f"{name[1:]}-{_CLUB_TYPE_WORDS[name[0]]}"
+
+
 class ClubWindow:
     """Separate tkinter window: menu bar to pick the club mid-session.
 
