@@ -25,7 +25,7 @@ cd "$REPO"
 tar czf - \
   --exclude='__pycache__' --exclude='*.pyc' --exclude='.pytest_cache' \
   golf_swing_analyzer.py swing_detection.py run_analyzer.py metrics_writer.py run_batch.bat \
-  lm_probe.py sc4pro_protocol.py sc4pro_driver.py voicecaddie_lm.py requirements.txt README.md tests/ \
+  lm_probe.py sc4pro_protocol.py sc4pro_driver.py voicecaddie_lm.py club_window.py requirements.txt README.md tests/ \
   | ssh -o BatchMode=yes "$TARGET" "cd /d $WIN_DIR && tar xzf -"
 
 echo "Pushed to $TARGET:$WIN_DIR"
