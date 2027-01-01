@@ -80,6 +80,35 @@ class Sc4ProDriver:
     def bind(self, loop):
         self._loop = loop
 
+    def set_club(self, club):
+        """Switch the club setting mid-session; safe from any thread.
+
+        The analyzer's tkinter menu callback runs on the main thread while
+        the BLE session runs on the client's asyncio loop, so the
+        DeviceSetting1 write is scheduled onto the bound loop with
+        run_coroutine_threadsafe. Best-effort: a failed write is logged and
+        swallowed (mirroring _send's tolerance of dropped writes); the new
+        club also applies to the next handshake via self._club.
+
+        Precondition: bind() has been called. VoiceCaddieLM binds before
+        start() and only publishes the driver after start().
+        """
+        self._club = int(club)
+        asyncio.run_coroutine_threadsafe(self._apply_club(), self._loop)
+
+    async def _apply_club(self):
+        """Push the current club to the device; runs on the event loop.
+
+        _send already logs the wire-level failure (sc4_cmd_tx_failed) and
+        re-raises; this wrapper logs the club-update failure and swallows it
+        so the fire-and-forget scheduled future never holds an exception.
+        """
+        try:
+            await self._send(sc4.CMD_DS1,
+                             sc4.device_setting1(sc4.DS1_CLUB, club=self._club))
+        except Exception as exc:
+            self._log.write("sc4_club_update_failed", error=str(exc))
+
     async def start(self):
         """Locate the TX characteristic, then run the handshake (arming)."""
         self._tx = self.find_tx_char()

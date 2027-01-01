@@ -327,3 +327,60 @@ def test_start_spawn_and_stop_joins_thread(monkeypatch):
     assert t is not None and t.daemon
     lm.stop()
     assert not t.is_alive()
+
+
+def test_set_club_sends_ds1_with_new_club():
+    # set_club marshals onto the loop and pushes the same club-only
+    # DeviceSetting1 the handshake sends; the device then reports the club in
+    # seq=1 metadata.
+    async def scenario():
+        client = _FakeSc4Client()
+        driver = Sc4ProDriver(client, club=sc4.ClubType.W5)
+        driver.bind(asyncio.get_running_loop())
+        await client.start_notify(client.services[0].characteristics[1],
+                                  driver.on_notify)
+        await driver.start()
+        driver.set_club(sc4.ClubType.W1)
+        for _ in range(300):
+            if any(p[1] == sc4.CMD_DS1 and p[15] == int(sc4.ClubType.W1)
+                   for p in client.written):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("set_club did not push the new club")
+        assert driver._club == int(sc4.ClubType.W1)
+
+    asyncio.run(scenario())
+
+
+def test_set_club_write_failure_is_logged_not_raised():
+    # A dropped write must not raise out of the fire-and-forget scheduled
+    # coroutine; the failure is logged (wire-level by _send, club-level here).
+    async def scenario():
+        client = _FakeSc4Client()
+        events = []
+
+        class _Log:
+            def write(self, event, **fields):
+                events.append((event, fields))
+
+        driver = Sc4ProDriver(client, log=_Log(), club=sc4.ClubType.W5)
+        driver.bind(asyncio.get_running_loop())
+        await client.start_notify(client.services[0].characteristics[1],
+                                  driver.on_notify)
+        await driver.start()
+
+        async def fail_write(char, packet, response=False):
+            raise RuntimeError("ble write failed")
+
+        client.write_gatt_char = fail_write
+        driver.set_club(sc4.ClubType.W1)
+        for _ in range(300):
+            if any(event == "sc4_club_update_failed" for event, _fields in events):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("write failure was not logged")
+        assert driver._club == int(sc4.ClubType.W1)
+
+    asyncio.run(scenario())
