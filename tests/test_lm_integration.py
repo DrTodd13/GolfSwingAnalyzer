@@ -184,3 +184,74 @@ def test_lm_address_accepted():
          "--no-display", "--duration", "0.1"])
     assert args.lm is True
     assert args.lm_address == "e0:53:70:5e:20:e6"
+
+
+def test_format_shot_timestamp_pm():
+    # The device clock is 24-hour (the host syncs it via time.localtime),
+    # so 17:00 must render as 5:.. PM.
+    from golf_swing_analyzer import format_shot_timestamp
+    metrics = {"year": 2026, "month": 12, "day": 31, "hour": 17,
+               "minute": 39, "second": 17}
+    assert format_shot_timestamp(metrics) == "12/31/2026 5:39:17 PM"
+
+
+def test_format_shot_timestamp_am_noon_and_midnight():
+    from golf_swing_analyzer import format_shot_timestamp
+    # Morning: single-digit month/day/minute are zero-padded.
+    assert format_shot_timestamp(
+        {"year": 2026, "month": 1, "day": 5, "hour": 9,
+         "minute": 5, "second": 7}) == "01/05/2026 9:05:07 AM"
+    # Noon is 12 PM; midnight is 12 AM.
+    assert format_shot_timestamp(
+        {"year": 2026, "month": 12, "day": 31, "hour": 12,
+         "minute": 0, "second": 0}) == "12/31/2026 12:00:00 PM"
+    assert format_shot_timestamp(
+        {"year": 2026, "month": 12, "day": 31, "hour": 0,
+         "minute": 0, "second": 0}) == "12/31/2026 12:00:00 AM"
+
+
+def test_overlay_lines_collapses_datetime_into_one_line():
+    from golf_swing_analyzer import lm_overlay_lines
+    metrics = {"year": 2026, "month": 12, "day": 31, "hour": 17,
+               "minute": 39, "second": 17, "ball_speed": 142.3}
+    lines = lm_overlay_lines(metrics)
+    # The timestamp is a single leading line ...
+    assert lines[0] == "12/31/2026 5:39:17 PM"
+    assert "ball_speed: 142.3" in lines
+    # ... and the six date/time fields are not drawn separately.
+    date_prefixes = ("year:", "month:", "day:", "hour:", "minute:", "second:")
+    for line in lines:
+        assert not line.startswith(date_prefixes)
+
+
+def test_overlay_lines_without_datetime_unchanged():
+    # Backward compatibility: metrics without the seq=1 date fields render
+    # every key as before (no timestamp line).
+    from golf_swing_analyzer import lm_overlay_lines
+    assert lm_overlay_lines({"ball_speed": 142.3, "carry": 250}) == \
+        ["ball_speed: 142.3", "carry: 250"]
+
+
+def test_overlay_lines_hides_unknown_and_tail():
+    # unknown1 (an uninterpreted metadata byte) and tail (telemetry bytes;
+    # both seq=5 and seq=6 emit a "tail" key, so the driver's merge keeps a
+    # single tail) carry no user-facing meaning and must not render.
+    from golf_swing_analyzer import lm_overlay_lines
+    metrics = {"year": 2026, "month": 12, "day": 31, "hour": 17,
+               "minute": 39, "second": 17, "unknown1": 0, "tail": "aabbcc",
+               "ball_speed": 142.3}
+    lines = lm_overlay_lines(metrics)
+    assert lines[0] == "12/31/2026 5:39:17 PM"
+    assert "ball_speed: 142.3" in lines
+    assert not any(line.startswith("unknown1:") for line in lines)
+    assert not any(line.startswith("tail:") for line in lines)
+
+
+def test_draw_lm_overlay_with_datetime_changes_frame(tmp_path):
+    ana = _analyzer(tmp_path)
+    frame = np.zeros((480, 1280, 3), np.uint8)
+    metrics = {"year": 2026, "month": 12, "day": 31, "hour": 17,
+               "minute": 39, "second": 17, "ball_speed": 142.3}
+    out = ana._draw_lm_overlay(frame.copy(), metrics)
+    assert out.shape == frame.shape and out.dtype == frame.dtype
+    assert not np.array_equal(out, frame)

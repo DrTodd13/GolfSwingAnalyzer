@@ -140,6 +140,60 @@ def _probe_resolution_fps(camera_id: int,
     return live, best
 
 
+def format_shot_timestamp(metrics):
+    """Format the SC4 Pro shot timestamp as 'MM/DD/YYYY h:mm:ss AM/PM'.
+
+    The device clock is 24-hour (the host syncs it via time.localtime()), so
+    an hour of 17 must render as 5:.. PM. Month/day/minute/second are
+    zero-padded; the hour is not, matching the common 12-hour rendering.
+    Reads the seq=1 metadata keys year/month/day/hour/minute/second.
+    """
+    hour = metrics["hour"]
+    ampm = "AM" if hour < 12 else "PM"
+    hour12 = hour % 12
+    if hour12 == 0:
+        hour12 = 12
+    return (f"{metrics['month']:02d}/{metrics['day']:02d}/{metrics['year']} "
+            f"{hour12}:{metrics['minute']:02d}:{metrics['second']:02d} {ampm}")
+
+
+# Overlay-hidden fields: telemetry/mystery bytes with no user-facing meaning.
+# Both the seq=5 (ShotDirection) and seq=6 (ShotSpinDetails) sub-packets emit
+# a "tail" key, so the driver's merge keeps only the last (seq=6); "unknown1"
+# is an uninterpreted metadata byte. Neither is useful on a clip, so
+# lm_overlay_lines skips them.
+OVERLAY_HIDDEN_FIELDS = {"unknown1", "tail"}
+
+
+def lm_overlay_lines(metrics):
+    """Build the clip-overlay display lines from a decoded-metrics dict.
+
+    The six seq=1 date/time fields (year..second) collapse into a single
+    leading 'MM/DD/YYYY h:mm:ss AM/PM' timestamp line; every other key renders
+    as 'key: value' (floats to one decimal, others via str()). Keys listed in
+    OVERLAY_HIDDEN_FIELDS (telemetry/mystery bytes) are skipped. Returns [] for
+    empty metrics. If the date fields are not all present, they render as
+    ordinary 'key: value' lines (no timestamp), so callers without seq=1
+    metadata are unaffected.
+    """
+    if not metrics:
+        return []
+    dt_keys = ("year", "month", "day", "hour", "minute", "second")
+    has_all_dt = all(key in metrics for key in dt_keys)
+    lines = []
+    if has_all_dt:
+        lines.append(format_shot_timestamp(metrics))
+    for key, value in metrics.items():
+        if key in OVERLAY_HIDDEN_FIELDS:
+            continue  # telemetry/mystery bytes: not shown on the clip
+        if has_all_dt and key in dt_keys:
+            continue  # already collapsed into the timestamp line
+        text = (f"{key}: {value:.1f}" if isinstance(value, float)
+                else f"{key}: {value}")
+        lines.append(text)
+    return lines
+
+
 class GolfSwingAnalyzer:
     """
     Monitors two cameras and detects golf swings.
@@ -444,10 +498,6 @@ class GolfSwingAnalyzer:
         h1, w1 = frame1.shape[:2]
         h2, w2 = frame2.shape[:2]
         
-        x1, y1, x2, y2 = self.roi_box
-
-        #print(h1, w1, h2, w2, x1, y1, x2, y2)
-        cv2.rectangle(frame1, (x1, y1), (x2, y2), (0,255,0), 2)
         if h1 != h2:
             # Resize to match height
             target_height = min(h1, h2)
@@ -695,20 +745,17 @@ class GolfSwingAnalyzer:
         """Draw decoded launch-monitor metrics as a top-left text block.
 
         cv2 draws in place, so this annotates the passed frame and returns it.
-        Metrics render as stacked "key: value" lines; floats get one decimal,
-        non-floats str(). A dark filled rect behind the text keeps it legible
-        over bright video. Empty/None metrics draw nothing.
+        Line text comes from lm_overlay_lines(), which collapses the six
+        seq=1 date/time fields into one "MM/DD/YYYY h:mm:ss AM/PM" timestamp
+        line and renders every other key as "key: value" (floats to one
+        decimal). A dark filled rect behind the text keeps it legible over
+        bright video. Empty/None metrics draw nothing.
         """
-        if not metrics:
+        lines = lm_overlay_lines(metrics)
+        if not lines:
             return frame
         font = cv2.FONT_HERSHEY_SIMPLEX
         scale, thickness = 0.6, 2
-        lines = []
-        for key, value in metrics.items():
-            # Floats get one decimal; everything else renders via str().
-            text = (f"{key}: {value:.1f}" if isinstance(value, float)
-                    else f"{key}: {value}")
-            lines.append(text)
         # Fixed vertical step between lines; measure widths to size the rect.
         step = 24
         max_w = max(cv2.getTextSize(t, font, scale, thickness)[0][0]
