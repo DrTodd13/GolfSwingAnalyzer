@@ -157,12 +157,27 @@ def format_shot_timestamp(metrics):
             f"{hour12}:{metrics['minute']:02d}:{metrics['second']:02d} {ampm}")
 
 
-# Overlay-hidden fields: telemetry/mystery bytes with no user-facing meaning.
-# Both the seq=5 (ShotDirection) and seq=6 (ShotSpinDetails) sub-packets emit
-# a "tail" key, so the driver's merge keeps only the last (seq=6); "unknown1"
-# is an uninterpreted metadata byte. Neither is useful on a clip, so
-# lm_overlay_lines skips them.
-OVERLAY_HIDDEN_FIELDS = {"unknown1", "tail"}
+# Overlay-hidden fields: telemetry/mystery bytes plus device/atmospheric
+# metadata with no user-facing meaning on a clip.
+#   - tail: both the seq=5 (ShotDirection) and seq=6 (ShotSpinDetails)
+#     sub-packets emit a "tail" key, so the driver's merge keeps only the last
+#     (seq=6).
+#   - unknown1: an uninterpreted metadata byte.
+#   - pressure_hpa / temperature_c / is_metric: atmospheric and config
+#     metadata (seq=1/2), not shot performance.
+OVERLAY_HIDDEN_FIELDS = {"unknown1", "tail", "pressure_hpa",
+                        "temperature_c", "is_metric"}
+
+# Display unit conversion. The SC4 Pro reports ball/club speed in m/s and apex
+# height in meters (manufacturer: distance in yards, speeds m/s, apex meters —
+# confirmed against the raw garage log: ball_speed 59.6 m/s = 133 mph, smash
+# factor 1.34). The overlay scales the two speed fields to mph and apex to
+# feet so the numbers read naturally, and suffixes the label with the unit.
+OVERLAY_UNIT_CONVERSION = {
+    "ball_speed": (2.23694, "_mph"),   # 1 m/s = 2.23694 mph
+    "club_speed": (2.23694, "_mph"),
+    "apex": (3.28084, "_ft"),          # 1 m = 3.28084 ft
+}
 
 
 def lm_overlay_lines(metrics):
@@ -171,10 +186,11 @@ def lm_overlay_lines(metrics):
     The six seq=1 date/time fields (year..second) collapse into a single
     leading 'MM/DD/YYYY h:mm:ss AM/PM' timestamp line; every other key renders
     as 'key: value' (floats to one decimal, others via str()). Keys listed in
-    OVERLAY_HIDDEN_FIELDS (telemetry/mystery bytes) are skipped. Returns [] for
-    empty metrics. If the date fields are not all present, they render as
-    ordinary 'key: value' lines (no timestamp), so callers without seq=1
-    metadata are unaffected.
+    OVERLAY_HIDDEN_FIELDS are skipped; keys in OVERLAY_UNIT_CONVERSION are
+    scaled to mph/ft and get a unit-suffixed label. Returns [] for empty
+    metrics. If the date fields are not all present, they render as ordinary
+    'key: value' lines (no timestamp), so callers without seq=1 metadata are
+    unaffected.
     """
     if not metrics:
         return []
@@ -188,6 +204,11 @@ def lm_overlay_lines(metrics):
             continue  # telemetry/mystery bytes: not shown on the clip
         if has_all_dt and key in dt_keys:
             continue  # already collapsed into the timestamp line
+        conversion = OVERLAY_UNIT_CONVERSION.get(key)
+        if conversion is not None:
+            multiplier, suffix = conversion
+            value = value * multiplier
+            key = key + suffix
         text = (f"{key}: {value:.1f}" if isinstance(value, float)
                 else f"{key}: {value}")
         lines.append(text)

@@ -217,7 +217,7 @@ def test_overlay_lines_collapses_datetime_into_one_line():
     lines = lm_overlay_lines(metrics)
     # The timestamp is a single leading line ...
     assert lines[0] == "12/31/2026 5:39:17 PM"
-    assert "ball_speed: 142.3" in lines
+    assert "ball_speed_mph: 318.3" in lines
     # ... and the six date/time fields are not drawn separately.
     date_prefixes = ("year:", "month:", "day:", "hour:", "minute:", "second:")
     for line in lines:
@@ -229,7 +229,7 @@ def test_overlay_lines_without_datetime_unchanged():
     # every key as before (no timestamp line).
     from golf_swing_analyzer import lm_overlay_lines
     assert lm_overlay_lines({"ball_speed": 142.3, "carry": 250}) == \
-        ["ball_speed: 142.3", "carry: 250"]
+        ["ball_speed_mph: 318.3", "carry: 250"]
 
 
 def test_overlay_lines_hides_unknown_and_tail():
@@ -242,9 +242,34 @@ def test_overlay_lines_hides_unknown_and_tail():
                "ball_speed": 142.3}
     lines = lm_overlay_lines(metrics)
     assert lines[0] == "12/31/2026 5:39:17 PM"
-    assert "ball_speed: 142.3" in lines
+    assert "ball_speed_mph: 318.3" in lines
     assert not any(line.startswith("unknown1:") for line in lines)
     assert not any(line.startswith("tail:") for line in lines)
+
+
+def test_overlay_lines_converts_units():
+    # SC4 Pro reports ball/club speed in m/s and apex in meters (manufacturer
+    # FAQ + raw garage log: 59.589 m/s = 133 mph). The overlay converts to
+    # mph / ft and suffixes the label with the unit.
+    from golf_swing_analyzer import lm_overlay_lines
+    metrics = {"ball_speed": 59.589, "club_speed": 44.477, "apex": 34.890}
+    lines = lm_overlay_lines(metrics)
+    assert "ball_speed_mph: 133.3" in lines
+    assert "club_speed_mph: 99.5" in lines
+    assert "apex_ft: 114.5" in lines
+
+
+def test_overlay_lines_hides_atmospheric_and_config_fields():
+    # pressure_hpa / temperature_c / is_metric are atmospheric/config metadata,
+    # not shot performance: they must not render on the clip.
+    from golf_swing_analyzer import lm_overlay_lines
+    metrics = {"ball_speed": 59.589, "pressure_hpa": 1013.0,
+               "temperature_c": 22.0, "is_metric": False}
+    lines = lm_overlay_lines(metrics)
+    assert "ball_speed_mph: 133.3" in lines
+    assert not any(line.startswith("pressure_hpa:") for line in lines)
+    assert not any(line.startswith("temperature_c:") for line in lines)
+    assert not any(line.startswith("is_metric:") for line in lines)
 
 
 def test_draw_lm_overlay_with_datetime_changes_frame(tmp_path):
