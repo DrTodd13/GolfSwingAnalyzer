@@ -14,6 +14,7 @@ import time
 import threading
 from swing_detection import MotionAnalyzer, FrameMotion, SwingDetector, SwingEvent
 from metrics_writer import MetricsWriter
+from club_window import ClubWindow, club_label
 try:
     import tkinter as tk
 except ImportError:
@@ -345,6 +346,7 @@ class GolfSwingAnalyzer:
         # to the clip overlay (Task 5); _pending_lm_source defaults to "video"
         # so a clip with no LM event still records a source.
         self.lm_client = lm_client
+        self.club_window = None
         self._pending_lm_metrics = None
         self._pending_lm_source = "video"
         # Batch-capture state (Task 2). batch_total=0 keeps the legacy
@@ -1148,6 +1150,10 @@ class GolfSwingAnalyzer:
             # _drain_lm_shots in process_frame.
             if self.lm_client is not None:
                 self.lm_client.start()
+                # Club picker is a separate tkinter window (highgui has no
+                # menu bar); only when a display is actually available.
+                if display and tk is not None:
+                    self.club_window = ClubWindow(self.lm_client)
 
             while True:
                 success = self.process_frame()
@@ -1192,6 +1198,10 @@ class GolfSwingAnalyzer:
                 
                 # Display live feed if requested
                 if display:
+                    # Process menu clicks even before the first frame arrives.
+                    club_win = getattr(self, "club_window", None)
+                    if club_win is not None:
+                        club_win.update()
                     if self.current_frame1 is not None and self.current_frame2 is not None:
                         # Create display frame from stored frames
                         display_frame = self.combine_frames_side_by_side(
@@ -1203,6 +1213,8 @@ class GolfSwingAnalyzer:
                             status = f"SWINGS {self.swings_saved}/{self.batch_total}  {mode}"
                         else:
                             status = "RECORDING" if self.is_recording else "MONITORING"
+                        if self.lm_client is not None:
+                            status += f" — {club_label(self.lm_client.club)}"
                         color = (0, 0, 255) if self.is_recording else (0, 255, 0)
                         cv2.putText(display_frame, status, (10, 30), 
                                   cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
@@ -1244,6 +1256,11 @@ class GolfSwingAnalyzer:
         # session. (It never touches the caps, but a clean shutdown stops it.)
         if self.lm_client is not None:
             self.lm_client.stop()
+        # Close the club-selection window (run() creates it; None when headless).
+        club_win = getattr(self, "club_window", None)
+        if club_win is not None:
+            club_win.close()
+            self.club_window = None
         # Stream ended mid post-roll (e.g. Ctrl-C): save the partial clip
         # instead of dropping the detected swing. run() calls cleanup() in
         # its finally block, so this also covers crashes.

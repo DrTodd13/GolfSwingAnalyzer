@@ -10,6 +10,7 @@ import time
 from collections import deque
 
 import numpy as np
+import sc4pro_protocol as sc4
 
 from golf_swing_analyzer import GolfSwingAnalyzer
 from swing_detection import MotionAnalyzer, SwingDetector
@@ -22,6 +23,10 @@ class _FakeLM:
     def __init__(self):
         self.shot_queue = queue.Queue()
         self.stopped = False
+        self.club = 0          # mirrors VoiceCaddieLM's driver default (W1)
+
+    def start(self):
+        pass
 
     def stop(self):
         # cleanup() calls this; the real client stops its BLE thread.
@@ -292,3 +297,84 @@ def test_compose_clip_frame_without_lines_is_plain_pair(tmp_path):
     f2 = np.full((480, 640, 3), 100, np.uint8)
     out = ana._compose_clip_frame(f1, f2, [])
     assert np.array_equal(out, ana.combine_frames_side_by_side(f1, f2))
+
+
+def test_run_draws_club_status_and_owns_window(tmp_path, monkeypatch):
+    # The run() glue: with an LM client and a display, the club window is
+    # created and updated each iteration, the status line carries the
+    # selected club, and cleanup() closes the window.
+    import cv2
+    import golf_swing_analyzer as gsa
+    from test_swing_detection import _FakeCam, _synthetic_frames
+    import itertools
+
+    lm = _FakeLM()
+    lm.club = int(sc4.ClubType.I3)
+    ana = _analyzer(tmp_path, lm_client=lm)
+    ana.batch_total = 0
+    ana.camera1_id = 0
+    ana.camera2_id = 1
+    ana.last_epoch_frame_count = 0
+    ana.initialize_cameras = lambda: None
+
+    wins = []
+
+    class _FakeClubWindow:
+        def __init__(self, lm):
+            self.lm = lm
+            self.updates = 0
+            self.closed = False
+            wins.append(self)
+
+        def update(self):
+            self.updates += 1
+
+        def close(self):
+            self.closed = True
+
+    texts = []
+    monkeypatch.setattr(gsa, "tk", object())   # hermetic: glue test, not real tkinter
+    monkeypatch.setattr(gsa, "ClubWindow", _FakeClubWindow)
+    monkeypatch.setattr(cv2, "putText",
+                        lambda img, text, *a, **k: texts.append(text))
+    monkeypatch.setattr(cv2, "imshow", lambda *a, **k: None)
+    monkeypatch.setattr(cv2, "waitKey", lambda *a: 0)
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda *a, **k: None)
+    ana.cap1 = _FakeCam(itertools.islice(_synthetic_frames(np.random.default_rng(11)), 10))
+    ana.cap2 = _FakeCam(itertools.islice(_synthetic_frames(np.random.default_rng(12)), 10))
+
+    ana.run(display=True, duration=60)
+
+    assert len(wins) == 1 and wins[0].lm is lm   # window built from the LM client
+    assert wins[0].updates >= 1                  # updated in the loop
+    assert wins[0].closed is True                # cleanup() closed it
+    assert ana.club_window is None               # and cleared
+    assert any("I3 (Iron)" in t for t in texts)  # status carries the club
+
+
+def test_run_headless_with_lm_does_not_create_window(tmp_path, monkeypatch):
+    # Review Focus #4: --lm with no display must not build a club window and
+    # must not crash; the LM client is still started and stopped.
+    import cv2
+    import golf_swing_analyzer as gsa
+    from test_swing_detection import _FakeCam, _synthetic_frames
+    import itertools
+
+    lm = _FakeLM()
+    ana = _analyzer(tmp_path, lm_client=lm)
+    ana.batch_total = 0
+    ana.camera1_id = 0
+    ana.camera2_id = 1
+    ana.last_epoch_frame_count = 0
+    ana.initialize_cameras = lambda: None
+
+    built = []
+    monkeypatch.setattr(gsa, "ClubWindow", lambda lm: built.append(lm))
+    monkeypatch.setattr(cv2, "destroyAllWindows", lambda *a, **k: None)
+    ana.cap1 = _FakeCam(itertools.islice(_synthetic_frames(np.random.default_rng(13)), 10))
+    ana.cap2 = _FakeCam(itertools.islice(_synthetic_frames(np.random.default_rng(14)), 10))
+
+    ana.run(display=False, duration=60)
+
+    assert built == []          # no window headless
+    assert lm.stopped           # cleanup() stopped the LM client

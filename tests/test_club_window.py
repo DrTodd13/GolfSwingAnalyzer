@@ -45,9 +45,9 @@ def test_club_window_select_pushes_to_lm():
     lm = _FakeLM()
     win = club_window.ClubWindow(lm)
     try:
-        win.select(int(sc4.ClubType.I7))
-        assert lm.set_club_calls == [int(sc4.ClubType.I7)]
-        assert lm.club == int(sc4.ClubType.I7)
-        assert "I7 (Iron)" in win._label.cget("text")
+        win.select(int(sc4.ClubType.I3))
+        assert lm.set_club_calls == [int(sc4.ClubType.I3)]
+        assert lm.club == int(sc4.ClubType.I3)
+        assert "I3 (Iron)" in win._label.cget("text")
     finally:
         win.close()
