@@ -384,3 +384,62 @@ def test_set_club_write_failure_is_logged_not_raised():
         assert driver._club == int(sc4.ClubType.W1)
 
     asyncio.run(scenario())
+
+
+def test_club_defaults_to_driver():
+    lm = VoiceCaddieLM()
+    assert lm.club == int(sc4.ClubType.W1)
+
+
+def test_club_param_overrides_default():
+    lm = VoiceCaddieLM(club=sc4.ClubType.PW)
+    assert lm.club == int(sc4.ClubType.PW)
+
+
+def test_set_club_without_session_updates_choice_only():
+    # No armed session: the choice is stored, nothing is pushed, no crash.
+    lm = VoiceCaddieLM()
+    lm.set_club(sc4.ClubType.I7)
+    assert lm.club == int(sc4.ClubType.I7)
+    assert lm._driver is None
+
+
+def test_set_club_choice_applies_at_next_connect():
+    # The design's claim: a choice made while disconnected is carried into
+    # the next session's handshake (the driver is built with club=self._club).
+    async def scenario():
+        client = _FakeSc4Client()
+        lm = VoiceCaddieLM()
+        lm.set_club(sc4.ClubType.I7)
+        lm._stop.set()                 # the poll loop exits immediately
+        await lm._run_session(client)
+        await asyncio.sleep(0.05)      # let the post-arm re-apply coroutine run
+        ds1 = [p for p in client.written if p[1] == sc4.CMD_DS1]
+        assert ds1, "handshake did not send DeviceSetting1"
+        assert ds1[0][15] == int(sc4.ClubType.I7)
+
+    asyncio.run(scenario())
+
+
+def test_club_chosen_during_handshake_is_reapplied(monkeypatch):
+    # Builder refinement: a selection made while the driver ref is not yet
+    # published (handshake window) must not be lost — _run_session re-applies
+    # the stored club after arming.
+    async def scenario():
+        client = _FakeSc4Client()
+        lm = VoiceCaddieLM()
+        original_start = Sc4ProDriver.start
+
+        async def start_then_switch(driver, *args, **kwargs):
+            lm.set_club(sc4.ClubType.PW)   # user picks during the handshake
+            return await original_start(driver, *args, **kwargs)
+
+        monkeypatch.setattr(Sc4ProDriver, "start", start_then_switch)
+        lm._stop.set()
+        await lm._run_session(client)
+        await asyncio.sleep(0.05)
+        club_bytes = [p[15] for p in client.written if p[1] == sc4.CMD_DS1]
+        assert int(sc4.ClubType.PW) in club_bytes, \
+            "handshake-window choice was not re-applied after arming"
+
+    asyncio.run(scenario())

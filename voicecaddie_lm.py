@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from lm_probe import matches_device, scan_devices, ScannedDevice
 from sc4pro_driver import Sc4ProDriver
+import sc4pro_protocol as sc4
 
 try:
     from bleak import BleakClient
@@ -88,7 +89,7 @@ class VoiceCaddieLM:
     """
 
     def __init__(self, scan_timeout=8.0, connect_timeout=10.0, poll_interval=0.5,
-                 address=None, client_factory=None):
+                 address=None, client_factory=None, club=None):
         self.scan_timeout = scan_timeout
         self.connect_timeout = connect_timeout
         self.poll_interval = poll_interval
@@ -99,7 +100,13 @@ class VoiceCaddieLM:
         self._stop = threading.Event()
         self._thread = None
         self._client = None
+        self._driver = None
         self._client_factory = client_factory or self._default_client_factory
+        # Club selection defaults to the driver (W1). The analyzer's menu
+        # overrides it mid-session via set_club; a choice made while
+        # disconnected is carried into the next session's handshake because
+        # the driver is constructed with club=self._club.
+        self._club = int(club) if club is not None else int(sc4.ClubType.W1)
 
     @staticmethod
     def _default_client_factory(addr, timeout):
@@ -110,6 +117,24 @@ class VoiceCaddieLM:
     @property
     def connected(self):
         return bool(self._client and self._client.is_connected)
+
+    @property
+    def club(self):
+        """Selected club byte (the analyzer's status overlay reads this)."""
+        return self._club
+
+    def set_club(self, club):
+        """Select a club; called from the analyzer's main thread (tkinter).
+
+        The choice is stored immediately. When a session is armed, the new
+        club is pushed to the device through the driver (thread-safe). When
+        no session is armed, the choice applies at the next connect: the
+        driver is constructed with club=self._club.
+        """
+        self._club = int(club)
+        driver = self._driver
+        if driver is not None:
+            driver.set_club(self._club)
 
     # ---- pure helpers: no async, no BLE, directly unit-testable ----
 
@@ -211,7 +236,8 @@ class VoiceCaddieLM:
         the client cleans up when the loop exits.
         """
         self._client = client
-        driver = Sc4ProDriver(client, log=None, on_shot=self._on_driver_shot)
+        driver = Sc4ProDriver(client, log=None, on_shot=self._on_driver_shot,
+                              club=self._club)
         driver.bind(asyncio.get_running_loop())
         try:
             for service in client.services:
@@ -222,10 +248,18 @@ class VoiceCaddieLM:
             # Arm the device (handshake + ShotReady). Raises if no writable TX
             # characteristic exists; _async_main catches it and reconnects.
             await driver.start()
+            # Publish the driver, then re-apply the stored club: a selection
+            # made during the connect/handshake window (while _driver was
+            # still None) never reached the driver, and the handshake sent the
+            # construction-time club. One extra club-only DS1 keeps the device
+            # in sync.
+            self._driver = driver
+            driver.set_club(self._club)
             print("[lm] SC4 Pro armed (handshake + ShotReady done).")
             while client.is_connected and not self._stop.is_set():
                 await asyncio.sleep(self.poll_interval)
         finally:
+            self._driver = None
             if client.is_connected:
                 try:
                     await client.disconnect()
