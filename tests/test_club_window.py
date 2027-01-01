@@ -51,3 +51,82 @@ def test_club_window_select_pushes_to_lm():
         assert "I3 (Iron)" in win._label.cget("text")
     finally:
         win.close()
+
+
+def test_window_close_guard_survives_wm_close(monkeypatch):
+    # User WM-closes the Club window: tkinter's WM_DELETE_WINDOW handler
+    # destroys the root, so the run loop's update() and cleanup's close() must
+    # survive without raising or double-destroying. Hermetic (no display): a
+    # fake tkinter whose root's update() raises TclError the way a destroyed
+    # root does, and whose winfo_exists() reports the root gone.
+    import club_window
+
+    class _TclError(Exception):
+        pass
+
+    class _Root:
+        def __init__(self):
+            self.destroy_count = 0
+            self.update_calls = 0
+
+        def title(self, s):
+            pass
+
+        def config(self, **kw):
+            pass
+
+        def geometry(self, s):
+            pass
+
+        def update(self):
+            self.update_calls += 1
+            raise _TclError("broken window")  # destroyed-root behavior
+
+        def destroy(self):
+            self.destroy_count += 1
+
+        def winfo_exists(self):
+            return False  # root already gone (WM-closed)
+
+    class _Label:
+        def __init__(self, parent, text=None):
+            self._text = text
+
+        def pack(self, **kw):
+            pass
+
+        def config(self, **kw):
+            if "text" in kw:
+                self._text = kw["text"]
+
+    class _Menu:
+        def __init__(self, parent):
+            pass
+
+        def add_command(self, **kw):
+            pass
+
+    class _FakeTk:
+        TclError = _TclError
+        Tk = _Root
+        Label = _Label
+        Menu = _Menu
+
+    monkeypatch.setattr(club_window, "tk", _FakeTk)
+
+    class _FakeLM:
+        def __init__(self):
+            self.club = int(sc4.ClubType.W1)
+            self.set_club_calls = []
+
+        def set_club(self, club):
+            self.set_club_calls.append(int(club))
+            self.club = int(club)
+
+    win = club_window.ClubWindow(_FakeLM())
+    win.update()                # must not raise despite the destroyed root
+    assert win._closed is True  # update() marked the window closed
+    win.update()                # subsequent updates are no-ops
+    assert win._root.update_calls == 1
+    win.close()                 # idempotent: root already gone -> no destroy
+    assert win._root.destroy_count == 0

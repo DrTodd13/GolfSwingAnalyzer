@@ -443,3 +443,33 @@ def test_club_chosen_during_handshake_is_reapplied(monkeypatch):
             "handshake-window choice was not re-applied after arming"
 
     asyncio.run(scenario())
+
+
+def test_set_club_forwards_to_published_driver_during_session():
+    # The headline mid-session flow: with a session armed (driver published),
+    # lm.set_club must forward to driver.set_club so the choice reaches the
+    # device. No other club test exercises this branch — they cover storage
+    # only (no session), connect-time carry, and post-arm re-apply.
+    async def scenario():
+        client = _FakeSc4Client()
+        lm = VoiceCaddieLM()
+        lm._stop.clear()                 # keep the poll loop alive
+        task = asyncio.create_task(lm._run_session(client))
+        for _ in range(300):             # wait for the post-arm driver publish
+            if lm._driver is not None:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("driver was never published")
+        lm.set_club(sc4.ClubType.PW)     # user picks mid-session
+        for _ in range(300):             # let the forwarded write land
+            if any(p[1] == sc4.CMD_DS1 and p[15] == int(sc4.ClubType.PW)
+                   for p in client.written):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("mid-session set_club never reached the device")
+        lm._stop.set()
+        await task
+
+    asyncio.run(scenario())

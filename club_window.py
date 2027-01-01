@@ -43,6 +43,7 @@ class ClubWindow:
     def __init__(self, lm_client):
         self._lm = lm_client
         self._root = tk.Tk()
+        self._closed = False
         self._root.title("Club")
         self._label = tk.Label(self._root,
                                text=f"Selected: {club_label(lm_client.club)}")
@@ -63,9 +64,32 @@ class ClubWindow:
         self._label.config(text=f"Selected: {club_label(club)}")
 
     def update(self):
-        """Process pending tkinter events (menu clicks). Call each loop iter."""
-        self._root.update()
+        """Process pending tkinter events (menu clicks). Call each loop iter.
+
+        If the user closed the window via the window manager, tkinter has
+        already destroyed the root, so update() raises TclError; catch it and
+        stop pumping (a no-op thereafter) so a user-initiated close cannot kill
+        the analyzer's run loop.
+        """
+        if self._closed:
+            return
+        try:
+            self._root.update()
+        except tk.TclError:
+            self._closed = True
 
     def close(self):
-        """Destroy the window (analyzer cleanup)."""
-        self._root.destroy()
+        """Destroy the window (analyzer cleanup).
+
+        Idempotent, and safe when the user already closed the window via the
+        WM: the root is destroyed out from under us, so only destroy a root
+        that still exists; a TclError from a dead interpreter is ignored.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._root.winfo_exists():
+                self._root.destroy()
+        except tk.TclError:
+            pass
