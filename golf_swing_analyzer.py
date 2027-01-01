@@ -215,6 +215,18 @@ def lm_overlay_lines(metrics):
     return lines
 
 
+# Saved-clip overlay panel: a fixed metrics column to the LEFT of the two
+# camera frames, so the launch-monitor text never covers the swing. Scale and
+# margins are tuned so up to ~17 lines fit the (shrunk) camera height on a
+# typical 1366-wide screen.
+_LM_PANEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
+_LM_PANEL_SCALE = 0.5
+_LM_PANEL_THICKNESS = 1
+_LM_PANEL_PAD = 8          # horizontal padding inside the panel
+_LM_PANEL_MARGIN = 6       # vertical margin above the first / below the last line
+_LM_PANEL_MAX_STEP = 26    # cap line spacing so a tall panel doesn't over-space
+
+
 class GolfSwingAnalyzer:
     """
     Monitors two cameras and detects golf swings.
@@ -504,6 +516,47 @@ class GolfSwingAnalyzer:
             return (frame is not None, frame.copy() if frame is not None else None)
         return cap.read()
     
+    def _compose_clip_frame(self, frame1, frame2, lm_lines):
+        """Compose one saved-clip frame: [text panel | camera1 | camera0].
+
+        With overlay lines the metrics render in a dedicated left column (black
+        panel, white text) so they never cover the cameras; the two camera
+        frames share the width left over after the panel. Without lines this is
+        the plain side-by-side pair, so a clip with no launch-monitor metrics
+        is unchanged.
+        """
+        if not lm_lines:
+            return self.combine_frames_side_by_side(frame1, frame2)
+        # Size the panel to the widest line so no line clips horizontally.
+        max_w = max(cv2.getTextSize(t, _LM_PANEL_FONT, _LM_PANEL_SCALE,
+                                    _LM_PANEL_THICKNESS)[0][0]
+                    for t in lm_lines)
+        panel_w = max_w + 2 * _LM_PANEL_PAD
+        # Equalise camera heights, concatenate, and resize the pair to the
+        # width left over after the panel (mirrors combine_frames_side_by_side).
+        h1, w1 = frame1.shape[:2]
+        h2, w2 = frame2.shape[:2]
+        if h1 != h2:
+            th = min(h1, h2)
+            frame1 = cv2.resize(frame1, (int(w1 * th / h1), th))
+            frame2 = cv2.resize(frame2, (int(w2 * th / h2), th))
+        pair = np.hstack((frame1, frame2))
+        ph, pw = pair.shape[:2]
+        avail_w = self.screen_width - panel_w
+        pair = cv2.resize(pair, (avail_w, int(ph * avail_w / pw)))
+        # Black panel, white text; line spacing fits the panel height.
+        panel = np.zeros((pair.shape[0], panel_w, 3), dtype=np.uint8)
+        n = len(lm_lines)
+        step = min(_LM_PANEL_MAX_STEP,
+                   (pair.shape[0] - 2 * _LM_PANEL_MARGIN) // n)
+        first_baseline = _LM_PANEL_MARGIN + step
+        for i, text in enumerate(lm_lines):
+            cv2.putText(panel, text, (_LM_PANEL_PAD,
+                                      first_baseline + i * step),
+                        _LM_PANEL_FONT, _LM_PANEL_SCALE,
+                        (255, 255, 255), _LM_PANEL_THICKNESS)
+        return np.hstack((panel, pair))
+
     def combine_frames_side_by_side(self, frame1, frame2):
         """
         Combine two frames side by side.
@@ -543,8 +596,9 @@ class GolfSwingAnalyzer:
         (unchanged legacy behavior).
 
         When this clip was triggered by the launch monitor, the decoded shot
-        metrics are overlaid on every frame. They are consumed (cleared) here
-        so a later video-mode clip is never annotated with stale numbers.
+        metrics render in a dedicated left text column on every frame (so they
+        never cover the video). They are consumed (cleared) here so a later
+        video-mode clip is never annotated with stale numbers.
         """
         # Consume the LM shot metrics for THIS clip up front: clearing before
         # the "no frames" short-circuit guarantees a later clip is never
@@ -562,11 +616,16 @@ class GolfSwingAnalyzer:
             output_path = os.path.join(self.output_dir, f"swing_{timestamp}.mp4")
         print(f"Saving swing video to: {output_path}")
 
-        # Writer size comes from the COMBINED side-by-side frame (the code
-        # below writes exactly these), not a single camera frame.
-        sample_frame = self.combine_frames_side_by_side(
+        # The launch-monitor metrics render in their own left text column (not
+        # over the video); lm_overlay_lines is computed once for the whole clip.
+        lm_lines = lm_overlay_lines(lm_metrics) if lm_metrics else []
+
+        # Writer size comes from the composed clip frame (the code below writes
+        # exactly these), not a single camera frame.
+        sample_frame = self._compose_clip_frame(
             self.recording_frames1[0],
-            self.recording_frames2[0]
+            self.recording_frames2[0],
+            lm_lines,
         )
         height, width = sample_frame.shape[:2]
 
@@ -574,10 +633,7 @@ class GolfSwingAnalyzer:
         out = cv2.VideoWriter(output_path, fourcc, self.fps, (width, height))
 
         for frame1, frame2 in zip(self.recording_frames1, self.recording_frames2):
-            combined = self.combine_frames_side_by_side(frame1, frame2)
-            if lm_metrics:
-                combined = self._draw_lm_overlay(combined, lm_metrics)
-            out.write(combined)
+            out.write(self._compose_clip_frame(frame1, frame2, lm_lines))
 
         out.release()
 
@@ -761,36 +817,6 @@ class GolfSwingAnalyzer:
                 self._begin_swing_recording(event)
                 started = True
         return started
-
-    def _draw_lm_overlay(self, frame, metrics):
-        """Draw decoded launch-monitor metrics as a top-left text block.
-
-        cv2 draws in place, so this annotates the passed frame and returns it.
-        Line text comes from lm_overlay_lines(), which collapses the six
-        seq=1 date/time fields into one "MM/DD/YYYY h:mm:ss AM/PM" timestamp
-        line and renders every other key as "key: value" (floats to one
-        decimal). A dark filled rect behind the text keeps it legible over
-        bright video. Empty/None metrics draw nothing.
-        """
-        lines = lm_overlay_lines(metrics)
-        if not lines:
-            return frame
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        scale, thickness = 0.6, 2
-        # Fixed vertical step between lines; measure widths to size the rect.
-        step = 24
-        max_w = max(cv2.getTextSize(t, font, scale, thickness)[0][0]
-                    for t in lines)
-        x0, y0 = 10, 10 + step          # first baseline sits one step down
-        top = y0 - step                  # top of the first line's cell
-        # Dark backing rect (small padding) so white text reads over bright video.
-        cv2.rectangle(frame, (x0 - 6, top - 6),
-                      (x0 + max_w + 6, top + step * len(lines) + 6),
-                      (0, 0, 0), -1)
-        for i, text in enumerate(lines):
-            cv2.putText(frame, text, (x0, y0 + i * step), font, scale,
-                        (255, 255, 255), thickness)
-        return frame
 
     def _begin_swing_recording(self, event):
         """Snapshot the ring buffer as pre-roll and start post-roll capture.

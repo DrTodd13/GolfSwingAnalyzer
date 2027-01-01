@@ -146,13 +146,25 @@ def test_second_shot_during_recording_keeps_first_clip_overlay(tmp_path):
     # The in-progress clip's overlay still holds shot 1's metrics, not shot 2's.
     assert ana._pending_lm_metrics == {"ball_speed": 142.0}
 
-def test_draw_lm_overlay_changes_frame(tmp_path):
+def test_compose_clip_frame_adds_text_panel(tmp_path):
+    # Saved-clip layout: [text panel | camera1 | camera0]. The metrics render
+    # in a dedicated left column so they never cover the cameras.
+    from golf_swing_analyzer import lm_overlay_lines
     ana = _analyzer(tmp_path)
-    frame = np.zeros((480, 1280, 3), np.uint8)   # combined width
-    metrics = {"ball_speed": 142.3, "carry": 250, "launch_angle": 12.5}
-    out = ana._draw_lm_overlay(frame.copy(), metrics)
-    assert out.shape == frame.shape and out.dtype == frame.dtype
-    assert not np.array_equal(out, frame)        # text was drawn
+    f1 = np.full((480, 640, 3), 100, np.uint8)
+    f2 = np.full((480, 640, 3), 100, np.uint8)
+    lines = lm_overlay_lines({"year": 2026, "month": 12, "day": 31,
+                              "hour": 17, "minute": 39, "second": 17,
+                              "ball_speed": 142.3, "carry": 250})
+    out = ana._compose_clip_frame(f1, f2, lines)
+    plain = ana.combine_frames_side_by_side(f1, f2)
+    # Panel + shrunk cameras still total the screen width.
+    assert out.shape[1] == ana.screen_width
+    # Leftmost column is the black panel (not camera content), and the panel
+    # carries text brighter than the 100-gray cameras.
+    assert out[:, 0].max() == 0
+    assert plain[:, 0].max() == 100
+    assert out.max() > 100
 
 
 def test_save_video_clears_pending_metrics(tmp_path):
@@ -272,11 +284,11 @@ def test_overlay_lines_hides_atmospheric_and_config_fields():
     assert not any(line.startswith("is_metric:") for line in lines)
 
 
-def test_draw_lm_overlay_with_datetime_changes_frame(tmp_path):
+def test_compose_clip_frame_without_lines_is_plain_pair(tmp_path):
+    # No launch-monitor metrics: the saved frame is the plain side-by-side
+    # pair, so video-mode clips are unaffected by the panel layout.
     ana = _analyzer(tmp_path)
-    frame = np.zeros((480, 1280, 3), np.uint8)
-    metrics = {"year": 2026, "month": 12, "day": 31, "hour": 17,
-               "minute": 39, "second": 17, "ball_speed": 142.3}
-    out = ana._draw_lm_overlay(frame.copy(), metrics)
-    assert out.shape == frame.shape and out.dtype == frame.dtype
-    assert not np.array_equal(out, frame)
+    f1 = np.full((480, 640, 3), 100, np.uint8)
+    f2 = np.full((480, 640, 3), 100, np.uint8)
+    out = ana._compose_clip_frame(f1, f2, [])
+    assert np.array_equal(out, ana.combine_frames_side_by_side(f1, f2))
