@@ -1198,10 +1198,9 @@ class GolfSwingAnalyzer:
                 
                 # Display live feed if requested
                 if display:
-                    # Process menu clicks even before the first frame arrives.
-                    club_win = getattr(self, "club_window", None)
-                    if club_win is not None:
-                        club_win.update()
+                    # The club window runs its own tkinter event loop on a
+                    # dedicated thread (see club_window.py), so the menu needs
+                    # no per-frame pump here — it stays responsive on its own.
                     if self.current_frame1 is not None and self.current_frame2 is not None:
                         # Create display frame from stored frames
                         display_frame = self.combine_frames_side_by_side(

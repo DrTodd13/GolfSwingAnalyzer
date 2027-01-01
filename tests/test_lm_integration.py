@@ -322,12 +322,8 @@ def test_run_draws_club_status_and_owns_window(tmp_path, monkeypatch):
     class _FakeClubWindow:
         def __init__(self, lm):
             self.lm = lm
-            self.updates = 0
             self.closed = False
             wins.append(self)
-
-        def update(self):
-            self.updates += 1
 
         def close(self):
             self.closed = True
@@ -346,7 +342,6 @@ def test_run_draws_club_status_and_owns_window(tmp_path, monkeypatch):
     ana.run(display=True, duration=60)
 
     assert len(wins) == 1 and wins[0].lm is lm   # window built from the LM client
-    assert wins[0].updates >= 1                  # updated in the loop
     assert wins[0].closed is True                # cleanup() closed it
     assert ana.club_window is None               # and cleared
     assert any("I3 (Iron)" in t for t in texts)  # status carries the club

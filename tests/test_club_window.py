@@ -1,4 +1,7 @@
 # tests/test_club_window.py
+import threading
+import time
+
 import pytest
 import sc4pro_protocol as sc4
 import club_window
@@ -15,36 +18,116 @@ def test_club_label_groups_known_and_renders_bare_otherwise():
     assert club_window.club_label(int(sc4.ClubType.I7)) == "I7"
 
 
-def _display_available():
-    if club_window.tk is None:
-        return False
-    try:
-        root = club_window.tk.Tk()
-        root.destroy()
-        return True
-    except Exception:
-        return False
+# ---------------------------------------------------------------------------
+# Hermetic fake tkinter for ClubWindow's threaded design.
+#
+# ClubWindow runs its Tk event loop on a dedicated thread. These fakes drive
+# that design without a display: mainloop() blocks until quit() and runs the
+# after() callbacks that were scheduled, so close() and the WM-close handler
+# behave as they do against real tkinter.
+# ---------------------------------------------------------------------------
+class _TclError(Exception):
+    pass
 
 
-def test_club_window_select_pushes_to_lm():
+class _Root:
+    def __init__(self):
+        self.destroy_count = 0
+        self._alive = True
+        self._quit = threading.Event()
+        self._after_callbacks = []
+        self._lock = threading.Lock()
+
+    def title(self, s):
+        pass
+
+    def config(self, **kw):
+        pass
+
+    def geometry(self, s):
+        pass
+
+    def protocol(self, name, handler):
+        pass
+
+    def after(self, ms, fn):
+        with self._lock:
+            self._after_callbacks.append(fn)
+
+    def mainloop(self):
+        # Stand-in for tkinter's event loop: run the due after() callbacks,
+        # then block until quit() ends the loop.
+        while not self._quit.is_set():
+            with self._lock:
+                callbacks = self._after_callbacks
+                self._after_callbacks = []
+            for cb in callbacks:
+                cb()
+            time.sleep(0.005)
+
+    def quit(self):
+        self._quit.set()
+
+    def destroy(self):
+        self.destroy_count += 1
+        self._alive = False
+
+    def winfo_exists(self):
+        return self._alive
+
+
+class _Label:
+    def __init__(self, parent, text=None):
+        self._text = text
+
+    def pack(self, **kw):
+        pass
+
+    def config(self, **kw):
+        if "text" in kw:
+            self._text = kw["text"]
+
+    def cget(self, key):
+        if key == "text":
+            return self._text
+        return None
+
+
+class _Menu:
+    def __init__(self, parent):
+        pass
+
+    def add_command(self, **kw):
+        pass
+
+
+class _FakeTk:
+    TclError = _TclError
+    Tk = _Root
+    Label = _Label
+    Menu = _Menu
+
+
+class _FakeLM:
+    def __init__(self):
+        self.club = int(sc4.ClubType.W1)
+        self.set_club_calls = []
+
+    def set_club(self, club):
+        self.set_club_calls.append(int(club))
+        self.club = int(club)
+
+
+def test_club_window_select_pushes_to_lm(monkeypatch):
     # The menu seam: selecting a club pushes it to the LM client and refreshes
-    # the label. select() is the same code path the menu commands invoke; a
-    # real click would need a display and an event loop.
-    if not _display_available():
-        pytest.skip("no tkinter display")
-
-    class _FakeLM:
-        def __init__(self):
-            self.club = int(sc4.ClubType.W1)
-            self.set_club_calls = []
-
-        def set_club(self, club):
-            self.set_club_calls.append(int(club))
-            self.club = int(club)
-
+    # the label. select() is the same code path the menu commands invoke.
+    # Hermetic: the fake tkinter stands in for the real event loop, so this
+    # runs without a display and never touches tkinter from the wrong thread.
+    monkeypatch.setattr(club_window, "tk", _FakeTk)
     lm = _FakeLM()
     win = club_window.ClubWindow(lm)
     try:
+        win._ui_ready.wait(timeout=5.0)  # wait for the UI thread to build
         win.select(int(sc4.ClubType.I3))
         assert lm.set_club_calls == [int(sc4.ClubType.I3)]
         assert lm.club == int(sc4.ClubType.I3)
@@ -54,20 +137,42 @@ def test_club_window_select_pushes_to_lm():
 
 
 def test_window_close_guard_survives_wm_close(monkeypatch):
-    # User WM-closes the Club window: tkinter's WM_DELETE_WINDOW handler
-    # destroys the root, so the run loop's update() and cleanup's close() must
-    # survive without raising or double-destroying. Hermetic (no display): a
-    # fake tkinter whose root's update() raises TclError the way a destroyed
-    # root does, and whose winfo_exists() reports the root gone.
+    # User WM-closes the Club window: the WM_DELETE_WINDOW handler ends the
+    # event loop and tears the root down exactly once; a later close() must be
+    # an idempotent no-op (no double-destroy, no raise). Hermetic: the fake
+    # tkinter's mainloop() blocks until quit(), like the real one.
+    monkeypatch.setattr(club_window, "tk", _FakeTk)
+    win = club_window.ClubWindow(_FakeLM())
+    win._ui_ready.wait(timeout=5.0)  # UI built; the thread is now in mainloop
+    # Simulate the user clicking the window's close button.
+    win._on_wm_close()
+    win._thread.join(timeout=5.0)  # the thread tears down and exits
+    assert win._closed is True
+    assert win._root.destroy_count == 1
+    # A second close() is a no-op: the root was already destroyed.
+    win.close()
+    assert win._root.destroy_count == 1
+
+
+def test_club_window_runs_tkinter_on_dedicated_thread(monkeypatch):
+    # Crash fix (tkinter+OpenCV "NULL tstate" conflict on Windows): the club
+    # window's tkinter event loop must NOT run on the main thread, because the
+    # main thread also runs cv2.imshow/waitKey and interleaved event loops
+    # corrupt CPython's thread state. So ClubWindow must spin up its own thread
+    # and create the Tk root there. Hermetic (no display): a fake tkinter whose
+    # Tk() records the thread that constructed it.
     import club_window
+    import threading
+    import time
 
     class _TclError(Exception):
         pass
 
+    creator_thread_ids = []
+
     class _Root:
         def __init__(self):
-            self.destroy_count = 0
-            self.update_calls = 0
+            creator_thread_ids.append(threading.get_ident())
 
         def title(self, s):
             pass
@@ -78,15 +183,20 @@ def test_window_close_guard_survives_wm_close(monkeypatch):
         def geometry(self, s):
             pass
 
-        def update(self):
-            self.update_calls += 1
-            raise _TclError("broken window")  # destroyed-root behavior
+        def mainloop(self):
+            pass
 
         def destroy(self):
-            self.destroy_count += 1
+            pass
 
         def winfo_exists(self):
-            return False  # root already gone (WM-closed)
+            return True
+
+        def protocol(self, *args, **kw):
+            pass
+
+        def after(self, ms, fn):
+            pass
 
     class _Label:
         def __init__(self, parent, text=None):
@@ -117,16 +227,21 @@ def test_window_close_guard_survives_wm_close(monkeypatch):
     class _FakeLM:
         def __init__(self):
             self.club = int(sc4.ClubType.W1)
-            self.set_club_calls = []
 
         def set_club(self, club):
-            self.set_club_calls.append(int(club))
             self.club = int(club)
 
     win = club_window.ClubWindow(_FakeLM())
-    win.update()                # must not raise despite the destroyed root
-    assert win._closed is True  # update() marked the window closed
-    win.update()                # subsequent updates are no-ops
-    assert win._root.update_calls == 1
-    win.close()                 # idempotent: root already gone -> no destroy
-    assert win._root.destroy_count == 0
+    # Wait for the dedicated tkinter thread to construct the root.
+    for _ in range(300):
+        if creator_thread_ids:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("Tk root was never created")
+
+    main_thread_id = threading.get_ident()
+    assert creator_thread_ids[0] != main_thread_id, (
+        "Tk root created on the main thread — tkinter and OpenCV would share "
+        "the main thread's event loop (NULL tstate crash)")
+    win.close()

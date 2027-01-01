@@ -4,7 +4,19 @@ The live video is an OpenCV highgui window, which has no menu-bar API; the
 club picker lives here as a separate, small tkinter window with a real menu
 bar. tkinter is imported defensively (the analyzer degrades on headless
 boxes); ClubWindow is only constructed when a display is available.
+
+Threading: the tkinter event loop runs on a DEDICATED daemon thread, not the
+analyzer's main thread. The main thread runs the OpenCV highgui loop
+(cv2.imshow / cv2.waitKey); tkinter and OpenCV each run an event loop, and
+nesting them on one thread corrupts CPython's thread state on Windows
+(Fatal Python error: PyEval_RestoreThread ... current Python thread state is
+NULL — a known tkinter+OpenCV conflict, e.g. opencv/opencv#23603). ClubWindow
+therefore creates its Tk root and runs mainloop() on its own thread. close()
+is marshalled to that thread through a polling after() callback, because
+tkinter is not thread-safe.
 """
+import threading
+
 try:
     import tkinter as tk
 except ImportError:  # headless environments lack python3-tk; degrade instead
@@ -35,61 +47,96 @@ def club_label(code):
 class ClubWindow:
     """Separate tkinter window: menu bar to pick the club mid-session.
 
+    The tkinter event loop runs on a dedicated daemon thread (see the module
+    docstring), so it never shares the analyzer's main thread with OpenCV.
     One tk root per process: the analyzer's __init__ screen-width query
     destroys its root before run() constructs this window, so the two never
-    coexist. The window is owned by the analyzer's run()/cleanup() lifecycle.
+    coexist. The window is owned by the analyzer's run()/cleanup() lifecycle:
+    run() constructs it, cleanup() calls close().
     """
 
     def __init__(self, lm_client):
         self._lm = lm_client
-        self._root = tk.Tk()
+        self._root = None
+        self._label = None
         self._closed = False
-        self._root.title("Club")
-        self._label = tk.Label(self._root,
-                               text=f"Selected: {club_label(lm_client.club)}")
-        self._label.pack(padx=8, pady=6)
-        menu = tk.Menu(self._root)
-        for member in sc4.ClubType:
-            menu.add_command(label=club_label(int(member)),
-                             command=lambda m=member: self.select(int(m)))
-        self._root.config(menu=menu)
-        self._root.geometry("240x140")
+        # Set by close() or a WM-close. The tkinter thread's poll() sees it and
+        # quits the loop. threading.Event is thread-safe, so close() can set it
+        # from the analyzer's thread.
+        self._stop = threading.Event()
+        # Set once the Tk root and widgets exist, so callers (and tests) can
+        # wait for the UI before touching _label.
+        self._ui_ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="club-window")
+        self._thread.start()
+
+    def _run(self):
+        """Build the UI and run the tkinter event loop on this thread."""
+        try:
+            self._root = tk.Tk()
+            self._root.title("Club")
+            self._label = tk.Label(self._root,
+                                   text=f"Selected: {club_label(self._lm.club)}")
+            self._label.pack(padx=8, pady=6)
+            menu = tk.Menu(self._root)
+            for member in sc4.ClubType:
+                menu.add_command(label=club_label(int(member)),
+                                 command=lambda m=member: self.select(int(m)))
+            self._root.config(menu=menu)
+            self._root.geometry("240x140")
+            # Let the window manager's close button end the loop cleanly
+            # instead of destroying the root out from under the event loop.
+            self._root.protocol("WM_DELETE_WINDOW", self._on_wm_close)
+            self._ui_ready.set()
+            # Poll for a close() request; tkinter is not thread-safe, so
+            # close() only sets _stop and this callback acts on it.
+            self._root.after(100, self._poll)
+            self._root.mainloop()
+        finally:
+            self._teardown()
+
+    def _teardown(self):
+        """Destroy the root exactly once, after the event loop ends."""
+        try:
+            if self._root is not None and self._root.winfo_exists():
+                self._root.destroy()
+        except tk.TclError:
+            pass
+        self._closed = True
+
+    def _poll(self):
+        """Turn a close() request into a quit() on the tkinter thread."""
+        if self._stop.is_set():
+            self._root.quit()
+        else:
+            self._root.after(100, self._poll)
+
+    def _on_wm_close(self):
+        self._stop.set()
+        try:
+            self._root.quit()
+        except tk.TclError:
+            pass
 
     def select(self, club):
         """Push a club choice to the LM client and refresh the label.
 
-        Public seam: the menu commands call this; tests call it directly.
+        Public seam: the menu commands call this (on the tkinter thread);
+        tests may call it directly.
         """
         self._lm.set_club(club)
-        self._label.config(text=f"Selected: {club_label(club)}")
-
-    def update(self):
-        """Process pending tkinter events (menu clicks). Call each loop iter.
-
-        If the user closed the window via the window manager, tkinter has
-        already destroyed the root, so update() raises TclError; catch it and
-        stop pumping (a no-op thereafter) so a user-initiated close cannot kill
-        the analyzer's run loop.
-        """
-        if self._closed:
-            return
-        try:
-            self._root.update()
-        except tk.TclError:
-            self._closed = True
+        if self._label is not None:
+            self._label.config(text=f"Selected: {club_label(club)}")
 
     def close(self):
-        """Destroy the window (analyzer cleanup).
+        """Stop the event loop and destroy the window (analyzer cleanup).
 
-        Idempotent, and safe when the user already closed the window via the
-        WM: the root is destroyed out from under us, so only destroy a root
-        that still exists; a TclError from a dead interpreter is ignored.
+        Idempotent and safe from any thread: close() sets _stop, which the
+        tkinter thread's poll() turns into a quit() within ~100 ms, then joins
+        the thread so cleanup doesn't race its teardown.
         """
         if self._closed:
             return
-        self._closed = True
-        try:
-            if self._root.winfo_exists():
-                self._root.destroy()
-        except tk.TclError:
-            pass
+        self._stop.set()
+        self._thread.join(timeout=2.0)
