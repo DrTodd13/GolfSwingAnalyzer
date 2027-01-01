@@ -611,6 +611,7 @@ class GolfSwingAnalyzer:
         # Consume the LM shot metrics for THIS clip up front: clearing before
         # the "no frames" short-circuit guarantees a later clip is never
         # overlaid even if this save produced nothing.
+        save_ratio = 0.4
         lm_metrics = self._pending_lm_metrics
         self._pending_lm_metrics = None
         if not self.recording_frames1 or not self.recording_frames2:
@@ -640,14 +641,16 @@ class GolfSwingAnalyzer:
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         out = cv2.VideoWriter(output_path, fourcc, self.fps, (width, height))
 
-        for frame1, frame2 in zip(self.recording_frames1, self.recording_frames2):
+        fzip = zip(self.recording_frames1, self.recording_frames2)
+        fzip = fzip[:int(len(fzip) * save_ratio)]
+        for frame1, frame2 in fzip:
             out.write(self._compose_clip_frame(frame1, frame2, lm_lines))
 
         out.release()
 
-        duration = len(self.recording_frames1) / self.fps
+        duration = len(fzip) / self.fps
         print(f"Saved swing video: {output_path} ({duration:.2f} seconds, "
-              f"{len(self.recording_frames1)} frames)")
+              f"{len(fzip)} frames)")
         if self.batch_dir is not None:
             # Counter commits after the write, not before: a failed or
             # truncated write must not claim a captured swing.
