@@ -336,8 +336,9 @@ def test_run_draws_club_status_and_owns_window(tmp_path, monkeypatch):
     wins = []
 
     class _FakeClubWindow:
-        def __init__(self, lm):
+        def __init__(self, lm, on_quit=None):
             self.lm = lm
+            self.on_quit = on_quit  # quit button callback (may be None in tests)
             self.closed = False
             wins.append(self)
 

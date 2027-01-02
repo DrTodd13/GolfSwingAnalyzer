@@ -1161,8 +1161,12 @@ class GolfSwingAnalyzer:
                 self.lm_client.start()
                 # Club picker is a separate tkinter window (highgui has no
                 # menu bar); only when a display is actually available.
+                # Create quit event BEFORE constructing club window so the
+                # Quit button can signal clean shutdown via on_quit callback.
+                self._quit_requested = threading.Event()
                 if display and tk is not None:
-                    self.club_window = ClubWindow(self.lm_client)
+                    self.club_window = ClubWindow(
+                        self.lm_client, on_quit=self._quit_requested.set)
 
             while True:
                 success = self.process_frame()
@@ -1171,6 +1175,13 @@ class GolfSwingAnalyzer:
 
                 self.frame_count += 1
                 current_time = time.time()
+
+                # Quit button callback fires this event; break through finally
+                # so cleanup() runs normally (no Ctrl-C / Tcl teardown issues).
+                if getattr(self, '_quit_requested', None) is not None \
+                        and self._quit_requested.is_set():
+                    print("Quit requested via Club window")
+                    break
 
                 # One deadline check per iteration covers both the display
                 # and headless branches (the loop body is shared).

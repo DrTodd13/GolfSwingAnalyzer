@@ -91,11 +91,14 @@ class ClubWindow:
     run() constructs it, cleanup() calls close().
     """
 
-    def __init__(self, lm_client):
+    def __init__(self, lm_client, on_quit=None):
+        """on_quit is invoked when the Quit button (or WM close) is clicked;
+        pass a callable that signals the analyzer to exit cleanly."""
         self._lm = lm_client
         self._root = None
         self._label = None
         self._closed = False
+        self._on_quit = on_quit
         # Set by close() or a WM-close. The tkinter thread's poll() sees it and
         # quits the loop. threading.Event is thread-safe, so close() can set it
         # from the analyzer's thread.
@@ -121,6 +124,10 @@ class ClubWindow:
                                  command=lambda m=member: self.select(int(m)))
             self._root.config(menu=menu)
             self._root.geometry("240x140")
+            # Quit button exits the application cleanly through on_quit.
+            btn = tk.Button(self._root, text="Quit", command=self._request_quit)
+            btn.pack(padx=8, pady=(0, 6))
+
             # Let the window manager's close button end the loop cleanly
             # instead of destroying the root out from under the event loop.
             self._root.protocol("WM_DELETE_WINDOW", self._on_wm_close)
@@ -147,6 +154,12 @@ class ClubWindow:
             self._root.quit()
         else:
             self._root.after(100, self._poll)
+
+    def _request_quit(self):
+        """Quit button handler: request clean shutdown and stop our own loop."""
+        if self._on_quit is not None:
+            self._on_quit()          # signal analyzer to exit via cleanup()
+        self._stop.set()             # end the tkinter event loop on this thread
 
     def _on_wm_close(self):
         self._stop.set()

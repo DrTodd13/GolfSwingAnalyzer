@@ -101,11 +101,26 @@ class _Menu:
         pass
 
 
+class _Button:
+    """Fake Button that records its command so tests can invoke it."""
+    def __init__(self, parent, text=None, command=None):
+        self._text = text or ""
+        self._command = command
+
+    def pack(self, **kw):
+        pass
+
+    def config(self, **kw):
+        if "text" in kw:
+            self._text = kw["text"]
+
+
 class _FakeTk:
     TclError = _TclError
     Tk = _Root
     Label = _Label
     Menu = _Menu
+    Button = _Button
 
 
 class _FakeLM:
@@ -132,6 +147,37 @@ def test_club_window_select_pushes_to_lm(monkeypatch):
         assert lm.set_club_calls == [int(sc4.ClubType.I3)]
         assert lm.club == int(sc4.ClubType.I3)
         assert "I3 (Iron)" in win._label.cget("text")
+    finally:
+        win.close()
+
+
+def test_quit_button_invokes_on_quit_and_stops_loop(monkeypatch):
+    """Clicking Quit fires the on_quit callback and stops our own event loop.
+
+    The analyzer passes an event.set as on_quit; when triggered, run()'s loop
+    checks this flag each iteration and breaks through finally → cleanup(). That's
+    a clean shutdown path (no Ctrl-C / Tcl teardown issues). This test verifies that
+    the Quit button invokes on_quit exactly once AND sets _stop so mainloop exits.
+    """
+    monkeypatch.setattr(club_window, "tk", _FakeTk)
+
+    quit_called = []
+
+    def on_quit():
+        quit_called.append(1)
+
+    lm = _FakeLM()
+    win = club_window.ClubWindow(lm, on_quit=on_quit)
+    try:
+        win._ui_ready.wait(timeout=5.0)  # wait for UI thread to build buttons
+        # Simulate clicking the Quit button (command callback). We need access to
+        # the Button instance; in real tkinter it's self._root.winfo_children() but
+        # our fake doesn't track that — so we manually call _request_quit directly.
+        # In production, tk.Button(self._root, text="Quit", command=self._request_quit)
+        # means clicking invokes this same callback.
+        win._request_quit()
+        assert len(quit_called) == 1, "on_quit should be called exactly once"
+        assert win._stop.is_set(), "_stop must be set so mainloop exits cleanly"
     finally:
         win.close()
 
