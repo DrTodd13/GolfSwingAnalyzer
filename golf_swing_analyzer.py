@@ -641,7 +641,7 @@ class GolfSwingAnalyzer:
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         out = cv2.VideoWriter(output_path, fourcc, self.fps, (width, height))
 
-        fzip = zip(self.recording_frames1, self.recording_frames2)
+        fzip = list(zip(self.recording_frames1, self.recording_frames2))
         fzip = fzip[:int(len(fzip) * save_ratio)]
         for frame1, frame2 in fzip:
             out.write(self._compose_clip_frame(frame1, frame2, lm_lines))
