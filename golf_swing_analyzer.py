@@ -594,7 +594,7 @@ class GolfSwingAnalyzer:
         combined = cv2.resize(combined, new_size)
         return combined
     
-    def save_swing_video(self):
+    def save_swing_video(self, max_duration=4.0):
         """Save the recorded swing as a video file.
 
         Batch mode (batch_dir set): sequential names swing_01.mp4, ... in
@@ -607,13 +607,19 @@ class GolfSwingAnalyzer:
         metrics render in a dedicated left text column on every frame (so they
         never cover the video). They are consumed (cleared) here so a later
         video-mode clip is never annotated with stale numbers.
+
+        Args:
+            max_duration: Keep at most this many seconds of the recording,
+                regardless of total clip length (absolute trimming). Defaults
+                to 4.0 so a saved swing is ~4 s no matter how long the buffer
+                ran; pass None to disable trimming entirely.
         """
         # Consume the LM shot metrics for THIS clip up front: clearing before
         # the "no frames" short-circuit guarantees a later clip is never
         # overlaid even if this save produced nothing.
-        save_ratio = 0.4
         lm_metrics = self._pending_lm_metrics
         self._pending_lm_metrics = None
+        
         if not self.recording_frames1 or not self.recording_frames2:
             print("No frames to save")
             return
@@ -642,15 +648,19 @@ class GolfSwingAnalyzer:
         out = cv2.VideoWriter(output_path, fourcc, self.fps, (width, height))
 
         fzip = list(zip(self.recording_frames1, self.recording_frames2))
-        fzip = fzip[:int(len(fzip) * save_ratio)]
-        for frame1, frame2 in fzip:
+        
+        # Absolute trimming: keep only frames up to max_duration seconds worth.
+        max_frames = int(max_duration * self.fps) if max_duration else len(fzip)
+        fzip_kept = fzip[:max_frames]
+        
+        for frame1, frame2 in fzip_kept:
             out.write(self._compose_clip_frame(frame1, frame2, lm_lines))
 
         out.release()
 
-        duration = len(fzip) / self.fps
+        duration = len(fzip_kept) / self.fps
         print(f"Saved swing video: {output_path} ({duration:.2f} seconds, "
-              f"{len(fzip)} frames)")
+              f"{len(fzip_kept)} frames)")
         if self.batch_dir is not None:
             # Counter commits after the write, not before: a failed or
             # truncated write must not claim a captured swing.

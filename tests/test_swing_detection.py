@@ -344,7 +344,9 @@ def test_swing_clip_saved_end_to_end(tmp_path):
     cap = cv2.VideoCapture(str(clips[0]))
     assert cap.isOpened()
     try:
-        assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 210
+        # Absolute trimming: max_duration=4.0 → keep first 4s of frames at fps=30.
+        expected_frames = int(4.0 * ana.fps)   # 120 frames for default 4-second trim
+        assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == expected_frames
         assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1280
         assert int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 480
     finally:
